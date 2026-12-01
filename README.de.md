@@ -10,7 +10,7 @@ Anzeigeeinstellungen für Omarchy und Hyprland. Im App-Launcher nach `mbinder.de
 
 ## Bauen und installieren
 
-Die App setzt Omarchy mit Lua-basiertem Hyprland, die bestehenden Module `hypr.monitors` und `hypr.monitor-profiles` sowie den Profilumschalter `~/.local/bin/monitorprofil` voraus. Für die Tests werden Lua und Python 3 benötigt.
+Die App setzt Omarchy mit Lua-basiertem Hyprland, die bestehenden Module `hypr.monitors` und `hypr.monitor-profiles` sowie den Profilumschalter `~/.local/bin/monitorprofil` voraus. Der Umschalter akzeptiert `home` und `work`. Für die Tests werden Lua und Python 3 benötigt.
 
 ```sh
 ./bin/build
@@ -21,7 +21,7 @@ Die App setzt Omarchy mit Lua-basiertem Hyprland, die bestehenden Module `hypr.m
 
 `./bin/install` baut und installiert ein lokales Arch-Paket. `./bin/install --user` installiert die App für das eigene Konto. Beide Varianten kopieren das Lua-Modul nach `~/.config/hypr/` und binden es in die vorhandene `hyprland.lua` ein. Die Einrichtung legt eine Sicherung an. Vorhandene Monitorprofile und der Umschalter werden weiterverwendet.
 
-Die gespeicherten Werte liegen unter `${XDG_STATE_HOME:-$HOME/.local/state}/monitorprofile/mbinder.desktop-home.tsv` und `mbinder.desktop-arbeit.tsv`. In einer systemweiten Installation entfernt `/usr/share/mbinder.desktop/integration/setup uninstall` die Lua-Anbindung. Bei einer Benutzerinstallation liegt der Befehl unter `${XDG_DATA_HOME:-$HOME/.local/share}/mbinder.desktop/integration/setup`. Danach Hyprland neu laden.
+Die gespeicherten Werte liegen unter `${XDG_STATE_HOME:-$HOME/.local/state}/monitorprofile/mbinder.desktop-home.tsv` und `mbinder.desktop-work.tsv`. Die App liest auch Arbeitslayouts aus älteren Versionen. Bei systemweiter Installation entfernt `/usr/share/mbinder.desktop/integration/setup uninstall` die Lua-Anbindung. Bei einer Benutzerinstallation liegt der Befehl unter `${XDG_DATA_HOME:-$HOME/.local/share}/mbinder.desktop/integration/setup`. Danach Hyprland neu laden.
 
 ## Tastenkürzel
 

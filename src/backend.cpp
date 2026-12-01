@@ -151,8 +151,11 @@ Backend::~Backend() {
 
 QString Backend::activeProfile() {
     QFile file(profileDirectory() + "/aktiv");
-    if (file.open(QIODevice::ReadOnly) && file.readLine().trimmed() == "arbeit")
-        return QStringLiteral("arbeit");
+    if (file.open(QIODevice::ReadOnly)) {
+        const auto profile = file.readLine().trimmed();
+        if (profile == "work" || profile == "arbeit")
+            return QStringLiteral("work");
+    }
     return QStringLiteral("home");
 }
 
@@ -426,7 +429,7 @@ void Backend::discard() {
 }
 
 void Backend::switchProfile(const QString &profile) {
-    if (m_phase != QStringLiteral("idle") || dirty() || profile == m_profile || (profile != "home" && profile != "arbeit"))
+    if (m_phase != QStringLiteral("idle") || dirty() || profile == m_profile || (profile != "home" && profile != "work"))
         return;
     const auto helper = QDir::homePath() + "/.local/bin/monitorprofil";
     setMessage({});

@@ -1,6 +1,6 @@
 pkgname=mbinder.desktop
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Display arrangement and monitor profiles for Omarchy'
 arch=('x86_64')
 license=('MIT')

@@ -36,6 +36,11 @@ SCENARIOS = {
     "switch": "Reject save after another profile becomes active",
     "reject-new-file": "Remove an unverified new layout file",
     "restore-existing": "Restore an existing layout file after save fails",
+    "work-legacy-keep": "Save the legacy work layout under the canonical name",
+    "work-canonical-keep": "Prefer the canonical work layout when both files exist",
+    "work-reject-save": "Fall back to the untouched legacy work layout after save fails",
+    "work-legacy-race": "Reject save if the legacy work layout changed during preview",
+    "work-canonical-race": "Reject save if the canonical work layout appeared during preview",
     "timeout": "Roll back after the confirmation timeout",
 }
 
@@ -83,7 +88,11 @@ def mock_hyprctl(arguments):
     elif arguments == ["reload"]:
         profile_file = profile_root / "aktiv"
         profile = profile_file.read_text().strip() if profile_file.exists() else "home"
+        if profile == "arbeit":
+            profile = "work"
         layout = profile_root / f"mbinder.desktop-{profile}.tsv"
+        if profile == "work" and not layout.exists():
+            layout = profile_root / "mbinder.desktop-arbeit.tsv"
         outputs = json.loads((state / "base.json").read_text())
         if layout.exists():
             text = layout.read_text()
@@ -102,13 +111,25 @@ def verify_scenario(root, scenario):
     state.mkdir()
     files = state / "monitorprofile"
     files.mkdir()
-    saved_layout = files / "mbinder.desktop-home.tsv"
+    profile = "work" if scenario.startswith("work-") else "home"
+    saved_layout = files / f"mbinder.desktop-{profile}.tsv"
+    legacy_layout = files / "mbinder.desktop-arbeit.tsv"
     output = BASELINE[0]
     existing_layout = LAYOUT_HEADER + "\t".join((
         output["name"], output["description"].encode().hex(), output["serial"].encode().hex(),
         "1920x1080@59.95", "0", "0\n",
     ))
     offline_row = "DP-8\t4f66666c696e65\t313030\t1920x1080@60.00\t4000\t0"
+    canonical_offline_row = "DP-7\t4f66666c696e65\t313031\t1920x1080@60.00\t5000\t0"
+    legacy_text = existing_layout + offline_row + "\n"
+    if scenario == "work-canonical-keep":
+        legacy_text = "obsolete\n" * 32_768
+    if profile == "work":
+        raw_profile = "work" if scenario == "work-canonical-keep" else "arbeit"
+        (files / "aktiv").write_text(raw_profile + "\n")
+        legacy_layout.write_text(legacy_text)
+    if scenario == "work-canonical-keep":
+        saved_layout.write_text(existing_layout + canonical_offline_row + "\n")
     if scenario == "restore-existing":
         saved_layout.write_text(existing_layout)
     if scenario == "keep":
@@ -120,9 +141,9 @@ def verify_scenario(root, scenario):
     environment = os.environ | {"XDG_STATE_HOME": str(state), "PATH": f"{root}:{os.environ['PATH']}"}
     environment.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
     environment.pop("REJECT_PREVIEW_MODE", None)
-    if scenario in ("reject-new-file", "restore-existing"):
+    if scenario in ("reject-new-file", "restore-existing", "work-reject-save"):
         environment["REJECT_PREVIEW_MODE"] = "1"
-    result = subprocess.run([root / "preview-test", scenario], env=environment,
+    result = subprocess.run([root / "preview-test", scenario, profile], env=environment,
                             capture_output=True, timeout=23, text=True)
     try:
         assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
@@ -131,22 +152,32 @@ def verify_scenario(root, scenario):
             deadline = time.monotonic() + 4
             while time.monotonic() < deadline and json.loads(live.read_text()) != BASELINE:
                 time.sleep(0.05)
-        if scenario == "keep":
+        if scenario == "keep" or scenario.endswith("-keep"):
             actual, sibling = json.loads(live.read_text())
             assert (actual["x"], actual["refreshRate"]) == (-50, 74.93), actual
             assert sibling == BASELINE[1], sibling
             rows = {line.split("\t")[0]: line for line in saved_layout.read_text().splitlines()[1:]}
             assert rows["DP-1"].endswith("1920x1080@74.93\t-50\t0"), rows
             assert rows["DP-2"].endswith("1920x1080@59.95\t1920\t0"), rows
-            assert rows["DP-8"] == offline_row, rows
+            if scenario == "work-canonical-keep":
+                assert rows["DP-7"] == canonical_offline_row and "DP-8" not in rows, rows
+            else:
+                assert rows["DP-8"] == offline_row, rows
         else:
             assert json.loads(live.read_text()) == BASELINE, live.read_text()
             if scenario == "restore-existing":
                 assert saved_layout.read_text() == existing_layout
+            elif scenario == "work-canonical-race":
+                assert saved_layout.read_text() == LAYOUT_HEADER
             else:
                 assert not saved_layout.exists()
         if scenario == "switch":
-            assert (files / "aktiv").read_text() == "arbeit\n"
+            assert (files / "aktiv").read_text() == "work\n"
+        if profile == "work":
+            expected_legacy = legacy_text
+            if scenario == "work-legacy-race":
+                expected_legacy += "DP-9\t\t\t1920x1080@60.00\t6000\t0\n"
+            assert legacy_layout.read_text() == expected_legacy
     except Exception:
         log = state / "calls"
         if log.exists():

@@ -146,10 +146,19 @@ assert(not pcall(home.preview, header .. row("DP-6", mirrorDescription, "MIRROR-
 assert(not pcall(home.preview, header .. row("eDP-1", laptopDescription, "", "custom command", 0, 0)))
 assert(not pcall(home.preview, header .. row("eDP-1", "Wrong ID", "", "2560x1600@60", 0, 0)))
 
-boot("arbeit")
-assert(not rules[officeSelector].disabled and rules[officeSelector].mode == "1920x1080@59.94")
-assert(rules[officeSelector].scale == 1 and rules[officeSelector].position == "700x200")
-assert(rules["eDP-1"].position == "320x1080")
+for _, profile in ipairs({ "work", "arbeit" }) do
+    boot(profile)
+    assert(not rules[officeSelector].disabled and rules[officeSelector].mode == "1920x1080@59.94")
+    assert(rules[officeSelector].scale == 1 and rules[officeSelector].position == "700x200")
+    assert(rules["eDP-1"].position == "320x1080")
+end
+
+write("mbinder.desktop-work.tsv", header
+    .. row("DP-1", officeDescription, "OFFICE-01", "1920x1080@60", 800, 200))
+for _, profile in ipairs({ "work", "arbeit" }) do
+    boot(profile)
+    assert(rules[officeSelector].mode == "1920x1080@60" and rules[officeSelector].position == "800x200")
+end
 
 write("mbinder.desktop-home.tsv", "bad data file")
 home = boot("home")
@@ -173,3 +182,4 @@ LUA
 cmp -- "$fixture/original.lua" "$XDG_CONFIG_HOME/hypr/hyprland.lua"
 [[ ! -e $XDG_CONFIG_HOME/hypr/mbinder-desktop.lua ]]
 [[ -f $XDG_STATE_HOME/monitorprofile/mbinder.desktop-arbeit.tsv ]]
+[[ -f $XDG_STATE_HOME/monitorprofile/mbinder.desktop-work.tsv ]]

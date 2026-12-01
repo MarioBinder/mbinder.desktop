@@ -16,6 +16,7 @@ int main(int argc, char **argv) {
         return runPreviewWorker(arguments.value(2));
 
     const auto scenario = arguments.value(1);
+    const auto profileName = arguments.value(2, QStringLiteral("home"));
     const auto state = qEnvironmentVariable("XDG_STATE_HOME");
     QFile base(state + "/base.json");
     if (!base.open(QIODevice::ReadOnly))
@@ -39,7 +40,23 @@ int main(int argc, char **argv) {
             return;
         if (scenario == "switch") {
             QFile profile(state + "/monitorprofile/aktiv");
-            if (!profile.open(QIODevice::WriteOnly) || profile.write("arbeit\n") != 7) {
+            if (!profile.open(QIODevice::WriteOnly) || profile.write("work\n") != 5) {
+                app.exit(3);
+                return;
+            }
+        }
+        if (scenario == "work-legacy-race") {
+            QFile legacy(state + "/monitorprofile/mbinder.desktop-arbeit.tsv");
+            const QByteArray added = "DP-9\t\t\t1920x1080@60.00\t6000\t0\n";
+            if (!legacy.open(QIODevice::Append) || legacy.write(added) != added.size()) {
+                app.exit(3);
+                return;
+            }
+        }
+        if (scenario == "work-canonical-race") {
+            QFile layout(state + "/monitorprofile/mbinder.desktop-work.tsv");
+            const QByteArray emptyLayout = "mbinder.desktop 1\n";
+            if (!layout.open(QIODevice::WriteOnly) || layout.write(emptyLayout) != emptyLayout.size()) {
                 app.exit(3);
                 return;
             }
@@ -48,8 +65,8 @@ int main(int argc, char **argv) {
     });
     QObject::connect(&preview, &Preview::finished, &app, [&](bool kept, const QString &detail) {
         std::printf("kept=%d message=%s\n", kept, qPrintable(detail));
-        app.exit(kept == (scenario == "keep") ? 0 : 4);
+        app.exit(kept == (scenario == "keep" || scenario.endsWith("-keep")) ? 0 : 4);
     });
     QTimer::singleShot(20000, &app, [&] { app.exit(5); });
-    return preview.start("home", baseline, QJsonArray{change}) ? app.exec() : 6;
+    return preview.start(profileName, baseline, QJsonArray{change}) ? app.exec() : 6;
 }

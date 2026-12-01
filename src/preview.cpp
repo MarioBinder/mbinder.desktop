@@ -46,6 +46,14 @@ struct FileState {
     bool operator==(const FileState&) const = default;
 };
 
+struct LayoutState {
+    FileState canonical;
+    FileState legacy;
+
+    const FileState& loaded() const { return canonical.exists ? canonical : legacy; }
+    bool operator==(const LayoutState&) const = default;
+};
+
 class ProfileLock {
 public:
     explicit ProfileLock(const QString& path)
@@ -98,7 +106,7 @@ QString activeProfile(const FileState& state) {
         content.chop(1);
     if (content.isEmpty() || content == "home")
         return QStringLiteral("home");
-    return content == "arbeit" ? QStringLiteral("arbeit") : QString{};
+    return content == "work" || content == "arbeit" ? QStringLiteral("work") : QString{};
 }
 
 bool saveLayout(const QString& path, const QByteArray& data) {
@@ -369,7 +377,7 @@ struct Transaction {
     QString directory = stateDirectory();
     QString profile;
     FileState initialProfile;
-    FileState initialLayout;
+    LayoutState initialLayout;
     QByteArray savedLayout;
     Outputs baseline;
     Outputs expected;
@@ -380,6 +388,13 @@ struct Transaction {
     QString lockPath() const { return directory + "/lock"; }
     QString layoutPath() const { return directory + "/mbinder.desktop-" + profile + ".tsv"; }
 
+    bool readLayouts(LayoutState& state, bool trackLegacy = false) const {
+        state.legacy = {};
+        return readFile(layoutPath(), state.canonical)
+            && (profile != "work" || (state.canonical.exists && !trackLegacy)
+                || readFile(directory + "/mbinder.desktop-arbeit.tsv", state.legacy));
+    }
+
     QString stage() {
         const ProfileLock lock(lockPath());
         if (!lock.lock(150))
@@ -387,7 +402,7 @@ struct Transaction {
         if (!readFile(profilePath(), initialProfile) || activeProfile(initialProfile) != profile
             || !matchesLayout(baseline, readOutputs()))
             return message("The displays or the active profile changed. Review the current layout and try again.");
-        if (!readFile(layoutPath(), initialLayout) || !mergeLayout(initialLayout, snapshotRows(expected, changes), baseline, savedLayout))
+        if (!readLayouts(initialLayout) || !mergeLayout(initialLayout.loaded(), snapshotRows(expected, changes), baseline, savedLayout))
             return message("The saved display layout could not be read.");
         const QDeadlineTimer deadline(4000);
         touchedSession = true;
@@ -402,21 +417,30 @@ struct Transaction {
             return message("The monitor profile is currently being changed.");
 
         FileState currentProfile;
-        FileState currentLayout;
+        LayoutState currentLayout;
         if (!readFile(profilePath(), currentProfile) || currentProfile != initialProfile
-            || !readFile(layoutPath(), currentLayout) || currentLayout != initialLayout
+            || !readLayouts(currentLayout) || currentLayout != initialLayout
             || !matchesLayout(expected, readOutputs()))
             return message("The displays or the active profile changed. The new settings were discarded.");
 
         const auto path = layoutPath();
         if (!saveLayout(path, savedLayout))
             return message("The display layout could not be saved.");
-        if (reload() && waitForLayout(expected)) {
+        const FileState committedFile{true, savedLayout};
+        const LayoutState committedLayout{committedFile, initialLayout.legacy};
+        if (reload() && waitForLayout(expected)
+            && readFile(profilePath(), currentProfile) && currentProfile == initialProfile
+            && readLayouts(currentLayout, !initialLayout.canonical.exists) && currentLayout == committedLayout) {
             touchedSession = false;
             return {};
         }
 
-        const bool restored = initialLayout.exists ? saveLayout(path, initialLayout.bytes) : QFile::remove(path);
+        FileState currentFile;
+        if (!readFile(path, currentFile))
+            return message("Hyprland rejected the saved settings and the previous layout file could not be restored.");
+        if (currentFile != committedFile)
+            return message("The displays or the active profile changed. The new settings were discarded.");
+        const bool restored = initialLayout.canonical.exists ? saveLayout(path, initialLayout.canonical.bytes) : QFile::remove(path);
         if (!restored)
             return message("Hyprland rejected the saved settings and the previous layout file could not be restored.");
         return message("Hyprland did not apply the saved display settings. The previous layout was restored.");
@@ -539,7 +563,7 @@ int runPreviewWorker(const QString& socketName) {
     const auto request = QJsonDocument::fromJson(readLine(socket, QDeadlineTimer(4000))).object();
     Transaction transaction;
     transaction.profile = request.value("profile").toString();
-    if ((transaction.profile != "home" && transaction.profile != "arbeit")
+    if ((transaction.profile != "home" && transaction.profile != "work")
         || !indexOutputs(request.value("baseline").toArray(), transaction.baseline)
         || !prepareChanges(request.value("changes").toArray(), transaction.baseline, transaction.expected, transaction.changes)) {
         sendEvent(socket, "finished", false, message("The proposed display settings are invalid."));

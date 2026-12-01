@@ -7,6 +7,7 @@ local sequence = 0
 local profile = "home"
 
 local maxFileSize = 128 * 1024
+local noSuchFile = 2
 local stateHome = os.getenv("XDG_STATE_HOME")
 if not stateHome or stateHome == "" then
     stateHome = os.getenv("HOME") .. "/.local/state"
@@ -57,9 +58,9 @@ local function decodeRows(text)
 end
 
 local function readState(name, limit)
-    local file = io.open(stateDirectory .. "/" .. name, "r")
+    local file, _, errorCode = io.open(stateDirectory .. "/" .. name, "r")
     if not file then
-        return nil
+        return nil, errorCode == noSuchFile
     end
     local content = file:read(limit + 1) or ""
     file:close()
@@ -223,10 +224,12 @@ end
 
 function integration.start()
     hl.monitor = monitorRule
-    if (readState("aktiv", 64) or ""):match("^[^\n]+") == "arbeit" then
-        profile = "arbeit"
+    local selected = (readState("aktiv", 64) or ""):match("^[^\n]+")
+    profile = (selected == "work" or selected == "arbeit") and "work" or "home"
+    local stored, missing = readState("mbinder.desktop-" .. profile .. ".tsv", maxFileSize)
+    if missing and profile == "work" then
+        stored = readState("mbinder.desktop-arbeit.tsv", maxFileSize)
     end
-    local stored = readState("mbinder.desktop-" .. profile .. ".tsv", maxFileSize)
     if stored then
         local rows, reason = decodeRows(stored)
         if rows then

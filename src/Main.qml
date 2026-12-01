@@ -261,7 +261,7 @@ ApplicationWindow {
             Repeater {
                 model: [
                     { label: qsTr("Home"), value: "home" },
-                    { label: qsTr("Arbeit"), value: "arbeit" }
+                    { label: qsTr("Arbeit"), value: "work" }
                 ]
 
                 DesktopButton {
