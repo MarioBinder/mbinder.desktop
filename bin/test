@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+mkdir -p "$root/build/tests"
+cd "$root/build/tests"
+qmake6 "$root/tests/monitorlayout.pro"
+make -j"${BUILD_JOBS:-4}"
+./monitorlayout-tests
+"$root/integration/test"
+python3 "$root/tests/preview.py"

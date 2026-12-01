@@ -1,0 +1,26 @@
+pkgname=mbinder.desktop
+pkgver=0.1.0
+pkgrel=2
+pkgdesc='Display arrangement and monitor profiles for Omarchy'
+arch=('x86_64')
+license=('MIT')
+depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'layer-shell-qt' 'hyprland')
+makedepends=('gcc' 'make')
+options=('!debug')
+source=()
+sha256sums=()
+
+build() {
+    cd "$startdir/.."
+    ./bin/build
+}
+
+package() {
+    cd "$startdir/.."
+    install -Dm755 build/mbinder.desktop "$pkgdir/usr/bin/mbinder.desktop"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 pkgbuild/mbinder.desktop.png "$pkgdir/usr/share/icons/hicolor/96x96/apps/mbinder.desktop.png"
+    install -Dm644 pkgbuild/mbinder.desktop.desktop "$pkgdir/usr/share/applications/mbinder.desktop.desktop"
+    install -Dm755 integration/setup "$pkgdir/usr/share/mbinder.desktop/integration/setup"
+    install -Dm644 integration/mbinder-desktop.lua "$pkgdir/usr/share/mbinder.desktop/integration/mbinder-desktop.lua"
+}

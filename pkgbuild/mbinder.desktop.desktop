@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=mbinder.desktop
+GenericName=Display Settings
+GenericName[de]=Anzeigeeinstellungen
+Comment=Arrange monitors and set resolution and refresh rate
+Comment[de]=Monitore anordnen, Auflösung und Bildwiederholrate einstellen
+Exec=mbinder.desktop
+Icon=mbinder.desktop
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=Monitor;Resolution;Refresh rate;Display;Hyprland;
+Keywords[de]=Monitor;Auflösung;Bildwiederholrate;Anzeige;Hyprland;
+StartupWMClass=mbinder.desktop

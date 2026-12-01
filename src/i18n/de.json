@@ -1,0 +1,16 @@
+{
+    "The monitor profile is currently being changed.": "Das Monitorprofil wird gerade gewechselt.",
+    "The displays or the active profile changed. Review the current layout and try again.": "Die Monitore oder das aktive Profil haben sich geändert. Prüfe die aktuelle Anordnung und versuche es erneut.",
+    "The saved display layout could not be read.": "Die gespeicherte Anordnung konnte nicht gelesen werden.",
+    "Hyprland did not apply the requested display settings.": "Hyprland hat die gewählten Anzeigeeinstellungen nicht übernommen.",
+    "The displays or the active profile changed. The new settings were discarded.": "Die Monitore oder das aktive Profil haben sich geändert. Die neuen Einstellungen wurden verworfen.",
+    "The display layout could not be saved.": "Die Anordnung konnte nicht gespeichert werden.",
+    "Hyprland rejected the saved settings and the previous layout file could not be restored.": "Hyprland hat die gespeicherten Einstellungen abgelehnt. Die vorherige Profildatei konnte nicht wiederhergestellt werden.",
+    "Hyprland did not apply the saved display settings. The previous layout was restored.": "Hyprland hat die gespeicherten Einstellungen nicht übernommen. Die vorherige Anordnung wurde wiederhergestellt.",
+    "The display preview could not be started.": "Die Anzeigevorschau konnte nicht gestartet werden.",
+    "The connection to the display preview was lost.": "Die Verbindung zur Anzeigevorschau wurde unterbrochen.",
+    "The proposed display settings are invalid.": "Die gewählten Anzeigeeinstellungen sind ungültig.",
+    "The display profile directory could not be opened.": "Der Ordner für die Monitorprofile konnte nicht geöffnet werden.",
+    "Another display preview is already running.": "Es läuft bereits eine Anzeigevorschau.",
+    "The previous display settings could not be verified after reloading Hyprland.": "Die vorherigen Einstellungen konnten nach dem Neuladen von Hyprland nicht bestätigt werden."
+}

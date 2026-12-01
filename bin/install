@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+
+case "${1:-}" in
+    --user)
+        [ "$#" -eq 1 ]
+        "$root/bin/build"
+        data=${XDG_DATA_HOME:-"$HOME/.local/share"}
+        install -Dm755 "$root/build/mbinder.desktop" "$HOME/.local/bin/mbinder.desktop"
+        install -Dm644 "$root/pkgbuild/mbinder.desktop.desktop" "$data/applications/mbinder.desktop.desktop"
+        install -Dm644 "$root/pkgbuild/mbinder.desktop.png" "$data/icons/hicolor/96x96/apps/mbinder.desktop.png"
+        install -Dm755 "$root/integration/setup" "$data/mbinder.desktop/integration/setup"
+        install -Dm644 "$root/integration/mbinder-desktop.lua" "$data/mbinder.desktop/integration/mbinder-desktop.lua"
+        integration="$data/mbinder.desktop/integration/setup"
+        ;;
+    '')
+        cd "$root/pkgbuild"
+        makepkg -fi
+        integration=/usr/share/mbinder.desktop/integration/setup
+        ;;
+    *)
+        printf 'Aufruf: %s [--user]\n' "$0" >&2
+        exit 2
+        ;;
+esac
+
+"$integration" install
+reply=$(hyprctl reload)
+[ "$reply" = ok ]
+errors=$(hyprctl configerrors)
+if printf '%s\n' "$errors" | grep -q '[^[:space:]]'; then
+    printf '%s\n' "$errors" >&2
+    exit 1
+fi

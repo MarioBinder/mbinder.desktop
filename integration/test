@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+integration_dir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+fixture=$(mktemp -d)
+trap 'rm -rf -- "$fixture"' EXIT
+export XDG_CONFIG_HOME="$fixture/config"
+export XDG_STATE_HOME="$fixture/state"
+mkdir -p -- "$XDG_CONFIG_HOME/hypr" "$XDG_STATE_HOME/monitorprofile"
+
+cat > "$XDG_CONFIG_HOME/hypr/hyprland.lua" <<'LUA'
+require("default.hypr.omarchy")
+
+-- Keep this comment and the order of the user modules.
+require("hypr.monitors")
+require("hypr.monitor-profiles")
+require("hypr.bindings")
+LUA
+cp -- "$XDG_CONFIG_HOME/hypr/hyprland.lua" "$fixture/original.lua"
+
+"$integration_dir/setup" install --dry-run
+cmp -- "$fixture/original.lua" "$XDG_CONFIG_HOME/hypr/hyprland.lua"
+[[ ! -e $XDG_CONFIG_HOME/hypr/mbinder-desktop.lua ]]
+
+"$integration_dir/setup" install
+"$integration_dir/setup" install
+"$integration_dir/setup" status
+lua - "$XDG_CONFIG_HOME/hypr/mbinder-desktop.lua" <<'LUA'
+local module = arg[1]
+local state = os.getenv("XDG_STATE_HOME") .. "/monitorprofile/"
+
+local function write(name, text)
+    local file = assert(io.open(state .. name, "w"))
+    file:write(text)
+    file:close()
+end
+
+local function hex(text)
+    return (text:gsub(".", function(byte) return string.format("%02x", byte:byte()) end))
+end
+
+local function row(name, description, serial, mode, x, y)
+    return table.concat({ name, hex(description), hex(serial), mode, x, y }, "\t") .. "\n"
+end
+
+local header = "mbinder.desktop 1\n"
+local officeDescription = "Office display OFFICE-01"
+local officeSelector = "desc:" .. officeDescription
+local leftDescription = "Desk display PANEL-LEFT"
+local rightDescription = "Desk display PANEL-RIGHT"
+local laptopDescription = "Built-in panel"
+local mirrorDescription = "Presentation panel MIRROR-01"
+local mirrorSelector = "desc:" .. mirrorDescription
+local sharedSelector = "desc:Wall panel"
+local firstShared = "Wall panel left"
+local secondShared = "Wall panel right"
+local active = {}
+local rules = {}
+local applicationOrder, order = {}, 0
+local function register(rule)
+    rules[rule.output] = rules[rule.output] or {}
+    for key, value in pairs(rule) do
+        rules[rule.output][key] = value
+    end
+    order = order + 1
+    applicationOrder[rule.output] = order
+end
+hl = { monitor = register, get_monitors = function() return active end }
+
+local function boot(profile)
+    rules = {}
+    applicationOrder, order = {}, 0
+    write("aktiv", profile .. "\n")
+    local integration = assert(loadfile(module))()
+    integration.capture()
+    hl.monitor({ output = "", mode = "auto", scale = 1, bitdepth = 10 })
+    hl.monitor({ output = "eDP-1", position = "320x1080", scale = 1.6, transform = 1 })
+    hl.monitor({ output = "DVI-I-2", position = "1920x320", scale = 1, vrr = 2 })
+    hl.monitor({ output = "DVI-I-3", position = "4480x320", scale = 1 })
+    if profile == "home" then
+        hl.monitor({ output = officeSelector, disabled = true })
+    else
+        hl.monitor({ output = officeSelector, mode = "1920x1080@60", position = "1920x1040", scale = 1 })
+    end
+    hl.monitor({ output = mirrorSelector, mirror = "eDP-1" })
+    hl.monitor({ output = sharedSelector, scale = 1, bitdepth = 10 })
+    hl.monitor({ output = "DP-4", scale = 1, vrr = 2 })
+    integration.start()
+    assert(hl.monitor == register)
+    assert(mbinder_desktop == integration)
+    return integration
+end
+
+write("mbinder.desktop-home.tsv", header
+    .. row("eDP-1", laptopDescription, "", "2560x1600@240.00", -1400, 100)
+    .. row("DVI-I-2", leftDescription, "PANEL-LEFT", "2560x1440@74.93", 500, -120)
+    .. row("DVI-I-2", rightDescription, "PANEL-RIGHT", "2560x1440@59.95", 3060, -120)
+    .. row("DVI-I-2", "Portable display", "", "1920x1080@60", 500, 1400)
+    .. row("DP-1", "Another display", "", "1920x1080@60", 1500, 100)
+    .. row("DP-1", officeDescription, "OFFICE-01", "1920x1080@60", 999, 999)
+    .. row("DP-4", firstShared, "", "1920x1080@60", 8000, 0)
+    .. row("DP-5", secondShared, "", "1920x1080@60", 9920, 0)
+    .. row("DP-6", mirrorDescription, "MIRROR-01", "1920x1080@60", 0, 0))
+write("mbinder.desktop-arbeit.tsv", header
+    .. row("DP-1", officeDescription, "OFFICE-01", "1920x1080@59.94", 700, 200))
+
+local home = boot("home")
+assert(rules["eDP-1"].scale == 1.6 and rules["eDP-1"].transform == 1)
+assert(rules["eDP-1"].position == "-1400x100")
+assert(rules["desc:" .. leftDescription].vrr == 2)
+assert(rules["desc:" .. leftDescription].position == "500x-120")
+assert(rules["desc:" .. rightDescription].mode == "2560x1440@59.95")
+assert(rules["desc:Portable display"].position == "500x1400")
+assert(rules[officeSelector].disabled and not rules[officeSelector].position)
+assert(rules[mirrorSelector].mirror == "eDP-1" and not rules[mirrorSelector].position)
+assert(rules["DVI-I-2"].position == "1920x320")
+assert(rules["desc:" .. firstShared].position == "8000x0" and rules["desc:" .. firstShared].vrr == 2)
+assert(rules["desc:" .. secondShared].position == "9920x0" and rules["desc:" .. secondShared].bitdepth == 10)
+assert(applicationOrder[sharedSelector] < applicationOrder["desc:" .. firstShared])
+
+local reusedConnector = "DP-3"
+active = { { name = reusedConnector, description = "Unrelated monitor", serial = "", scale = 1, transform = 0 } }
+home.preview(header .. row(reusedConnector, "Unrelated monitor", "", "1920x1080@60", 0, 0))
+assert(applicationOrder[officeSelector] > applicationOrder[reusedConnector])
+assert(applicationOrder[officeSelector] < applicationOrder[mirrorSelector])
+assert(applicationOrder[mirrorSelector] < applicationOrder[sharedSelector])
+assert(applicationOrder[sharedSelector] < applicationOrder["desc:" .. secondShared])
+
+active = {
+    { name = "DVI-I-4", description = leftDescription, serial = "PANEL-LEFT", scale = 1, transform = 0 },
+    { name = "eDP-1", description = laptopDescription, serial = "", scale = 1.6, transform = 1 },
+    { name = "HDMI-A-1", description = "External", serial = "", scale = 1.25, transform = 0 },
+    { name = "DP-1", description = officeDescription, serial = "OFFICE-01", scale = 1, transform = 0 },
+    { name = "DP-6", description = mirrorDescription, serial = "MIRROR-01", scale = 1, transform = 0 },
+}
+home.preview(header .. row("DVI-I-4", leftDescription, "PANEL-LEFT", "2560x1440@59.95", 600, 0))
+assert(rules["desc:" .. leftDescription].position == "600x0" and rules["desc:" .. leftDescription].vrr == 2)
+home.preview(header .. row("HDMI-A-1", "External", "", "1920x1080@60", 0, 0))
+assert(rules["HDMI-A-1"].scale == 1.25 and rules["HDMI-A-1"].bitdepth == 10)
+
+local ok = pcall(home.preview, header
+    .. row("eDP-1", laptopDescription, "", "2560x1600@60", 0, 0)
+    .. row("DP-1", officeDescription, "OFFICE-01", "1920x1080@60", 0, 0))
+assert(not ok and rules["eDP-1"].position == "-1400x100")
+assert(not pcall(home.preview, header .. row("DP-6", mirrorDescription, "MIRROR-01", "1920x1080@60", 0, 0)))
+assert(not pcall(home.preview, header .. row("eDP-1", laptopDescription, "", "custom command", 0, 0)))
+assert(not pcall(home.preview, header .. row("eDP-1", "Wrong ID", "", "2560x1600@60", 0, 0)))
+
+boot("arbeit")
+assert(not rules[officeSelector].disabled and rules[officeSelector].mode == "1920x1080@59.94")
+assert(rules[officeSelector].scale == 1 and rules[officeSelector].position == "700x200")
+assert(rules["eDP-1"].position == "320x1080")
+
+write("mbinder.desktop-home.tsv", "bad data file")
+home = boot("home")
+assert(rules[officeSelector].disabled and rules["eDP-1"].position == "320x1080")
+active = {
+    { name = "DP-4", description = firstShared, serial = "", scale = 1, transform = 0 },
+    { name = "DP-5", description = secondShared, serial = "", scale = 1, transform = 0 },
+}
+home.preview(header
+    .. row("DP-4", firstShared, "", "1920x1080@60", 8000, 0)
+    .. row("DP-5", secondShared, "", "1920x1080@60", 9920, 0))
+assert(rules["desc:" .. firstShared].position == "8000x0" and rules["desc:" .. firstShared].vrr == 2)
+assert(rules["desc:" .. secondShared].position == "9920x0" and rules["desc:" .. secondShared].bitdepth == 10)
+assert(not rules[sharedSelector].position)
+LUA
+
+"$integration_dir/setup" uninstall --dry-run
+"$integration_dir/setup" status
+"$integration_dir/setup" uninstall
+"$integration_dir/setup" uninstall
+cmp -- "$fixture/original.lua" "$XDG_CONFIG_HOME/hypr/hyprland.lua"
+[[ ! -e $XDG_CONFIG_HOME/hypr/mbinder-desktop.lua ]]
+[[ -f $XDG_STATE_HOME/monitorprofile/mbinder.desktop-arbeit.tsv ]]

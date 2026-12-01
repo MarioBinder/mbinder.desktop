@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    printf 'Aufruf: %s install|uninstall|status [--dry-run]\n' "${0##*/}" >&2
+    exit 2
+}
+
+fail() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+
+action=${1:-}
+case "$action" in
+    install|uninstall|status) shift ;;
+    *) usage ;;
+esac
+dry_run=false
+if [[ ${1:-} == --dry-run && $action != status ]]; then
+    dry_run=true
+    shift
+fi
+[[ $# == 0 ]] || usage
+
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/hypr"
+config_file="$config_dir/hyprland.lua"
+module_file="$config_dir/mbinder-desktop.lua"
+source_dir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+module_source="$source_dir/mbinder-desktop.lua"
+
+capture_line='local mbinder_desktop_config = require("hypr.mbinder-desktop")'
+begin_line='mbinder_desktop_config.capture()'
+finish_line='mbinder_desktop_config.start()'
+defaults_line='require("default.hypr.omarchy")'
+monitors_line='require("hypr.monitors")'
+profiles_line='require("hypr.monitor-profiles")'
+module_marker="-- Managed by mbinder.desktop's Hyprland integration."
+
+[[ -f $config_file && ! -L $config_file ]] || fail "Hyprland-Konfigurationsdatei fehlt oder ist ein Symlink: $config_file"
+if [[ -L $module_file ]] || [[ -e $module_file && ( ! -f $module_file || $(head -n 1 -- "$module_file") != "$module_marker" ) ]]; then
+    fail "Das vorhandene Lua-Modul gehört nicht zu dieser Integration: $module_file"
+fi
+
+count_line() {
+    awk -v line="$1" '$0 == line { ++count } END { print count + 0 }' "$config_file"
+}
+
+capture_count=$(count_line "$capture_line")
+begin_count=$(count_line "$begin_line")
+finish_count=$(count_line "$finish_line")
+configured=false
+if [[ $capture_count == 1 && $begin_count == 1 && $finish_count == 1 ]]; then
+    configured=true
+elif [[ $capture_count != 0 || $begin_count != 0 || $finish_count != 0 ]]; then
+    fail "Die Einträge für mbinder.desktop in $config_file sind unvollständig."
+fi
+
+if [[ $action == status ]]; then
+    if $configured && [[ -f $module_file ]]; then
+        printf 'Hyprland-Integration eingerichtet in %s\n' "$config_file"
+        exit 0
+    fi
+    if $configured || [[ -f $module_file ]]; then
+        fail "Hyprland-Integration unvollständig in $config_dir."
+    fi
+    fail "Hyprland-Integration nicht eingerichtet in $config_dir."
+fi
+
+if [[ $action == install ]]; then
+    [[ -f $module_source ]] || fail "Lua-Modul fehlt: $module_source"
+    if ! $configured && ! awk -v defaults="$defaults_line" -v monitors="$monitors_line" -v profiles="$profiles_line" '
+        $0 == defaults { before=NR; ++defaultsCount }
+        $0 == monitors { manual=NR; ++monitorsCount }
+        $0 == profiles { after=NR; ++profilesCount }
+        END { exit !(defaultsCount == 1 && monitorsCount == 1 && profilesCount == 1 && before < manual && manual < after) }
+    ' "$config_file"; then
+        fail "Die erwartete Reihenfolge der Omarchy- und Monitorprofile fehlt in $config_file."
+    fi
+fi
+
+if $dry_run; then
+    case "$action" in
+        install)
+            if ! $configured; then
+                printf 'Sicherung anlegen und drei Ladezeilen einfügen in %s\n' "$config_file"
+            fi
+            if ! cmp -s -- "$module_source" "$module_file"; then
+                printf 'Lua-Modul installieren unter %s\n' "$module_file"
+            fi
+            ;;
+        uninstall)
+            if $configured; then
+                printf 'Sicherung anlegen und drei Ladezeilen entfernen aus %s\n' "$config_file"
+            fi
+            if [[ -f $module_file ]]; then
+                printf 'Lua-Modul entfernen unter %s\n' "$module_file"
+            fi
+            ;;
+    esac
+    exit 0
+fi
+
+temporary_config=
+temporary_module=
+cleanup() {
+    if [[ -n $temporary_config ]]; then rm -f -- "$temporary_config"; fi
+    if [[ -n $temporary_module ]]; then rm -f -- "$temporary_module"; fi
+}
+trap cleanup EXIT
+
+if { [[ $action == install ]] && ! $configured; } || { [[ $action == uninstall ]] && $configured; }; then
+    backup=$(mktemp -- "$config_file.mbinder-desktop.XXXXXXXX.bak")
+    cp -p -- "$config_file" "$backup"
+    temporary_config=$(mktemp --tmpdir="$config_dir" '.mbinder-desktop.config.XXXXXXXX')
+    awk -v action="$action" -v capture="$capture_line" -v begin="$begin_line" -v finish="$finish_line" \
+        -v defaults="$defaults_line" -v profiles="$profiles_line" '
+        action == "uninstall" && ($0 == capture || $0 == begin || $0 == finish) { next }
+        action == "install" && $0 == defaults { print capture; print begin }
+        { print }
+        action == "install" && $0 == profiles { print finish }
+    ' "$backup" > "$temporary_config"
+    chmod --reference="$backup" -- "$temporary_config"
+    printf 'Sicherung: %s\n' "$backup"
+fi
+
+if [[ $action == install ]] && ! cmp -s -- "$module_source" "$module_file"; then
+    temporary_module=$(mktemp --tmpdir="$config_dir" '.mbinder-desktop.module.XXXXXXXX')
+    install -m 0644 -- "$module_source" "$temporary_module"
+    if [[ -f $module_file ]]; then
+        backup_module=$(mktemp -- "$module_file.mbinder-desktop.XXXXXXXX.bak")
+        cp -p -- "$module_file" "$backup_module"
+        printf 'Sicherung: %s\n' "$backup_module"
+    fi
+    mv -fT -- "$temporary_module" "$module_file"
+fi
+
+if [[ -n $temporary_config ]]; then
+    cmp -s -- "$config_file" "$backup" || fail "Die Konfiguration wurde während des Vorgangs geändert: $config_file"
+    mv -fT -- "$temporary_config" "$config_file"
+fi
+
+if [[ $action == uninstall && -f $module_file ]]; then
+    rm -- "$module_file"
+fi
+
+if [[ $action == install ]]; then
+    printf 'Hyprland-Integration eingerichtet in %s\n' "$config_dir"
+else
+    printf 'Hyprland-Integration entfernt aus %s\n' "$config_dir"
+fi
