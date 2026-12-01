@@ -2,7 +2,7 @@
 
 [Deutsch](README.de.md)
 
-![Display settings with example monitors](docs/overview.png)
+![Display settings showing four monitors](docs/overview.png)
 
 Display settings for Omarchy and Hyprland. Drag the monitor tiles to arrange them, then select a monitor to change its resolution or refresh rate. **Identify monitors** shows each monitor's number and connector on the physical display for five seconds.
 

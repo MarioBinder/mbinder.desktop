@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-![Anzeigeeinstellungen mit vier Beispielmonitoren](docs/overview.png)
+![Anzeigeeinstellungen mit vier Monitoren](docs/overview.png)
 
 Anzeigeeinstellungen für Omarchy und Hyprland. Im App-Launcher nach `mbinder.desktop` suchen. Im Diagramm stehen Nummer und Anschluss der aktiven Monitore. Die Monitore lassen sich dort verschieben. Daneben stehen die Auflösungen und Bildwiederholraten des gewählten Monitors. „Monitore identifizieren“ blendet Nummer und Anschluss für fünf Sekunden auf den Bildschirmen ein.
 
