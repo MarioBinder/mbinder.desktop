@@ -41,7 +41,7 @@ void Translator::reload() {
 
 QString Translator::translate(const char *context, const char *source, const char *, int) const {
     if (qstrcmp(context, "Preview") != 0 && qstrcmp(context, "Backend") != 0
-        && qstrcmp(context, "Main") != 0 && qstrcmp(context, "Identify") != 0)
+        && qstrcmp(context, "Main") != 0 && qstrcmp(context, "Profiles") != 0 && qstrcmp(context, "Identify") != 0)
         return {};
     return m_catalog.value(QString::fromUtf8(source)).toString();
 }

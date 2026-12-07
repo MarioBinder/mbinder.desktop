@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    printf 'Aufruf: %s install|uninstall|status [--dry-run]\n' "${0##*/}" >&2
+    printf 'Aufruf: %s install|uninstall|status|import-legacy [--dry-run]\n' "${0##*/}" >&2
     exit 2
 }
 
@@ -13,7 +13,7 @@ fail() {
 
 action=${1:-}
 case "$action" in
-    install|uninstall|status) shift ;;
+    install|uninstall|status|import-legacy) shift ;;
     *) usage ;;
 esac
 dry_run=false
@@ -28,13 +28,18 @@ config_file="$config_dir/hyprland.lua"
 module_file="$config_dir/mbinder-desktop.lua"
 source_dir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 module_source="$source_dir/mbinder-desktop.lua"
+state_home=${XDG_STATE_HOME:-$HOME/.local/state}
+legacy_dir="$state_home/monitorprofile"
+store_dir="$state_home/mbinder.desktop"
+store="$store_dir/profiles.tsv"
 
 capture_line='local mbinder_desktop_config = require("hypr.mbinder-desktop")'
 begin_line='mbinder_desktop_config.capture()'
 finish_line='mbinder_desktop_config.start()'
+shortcut_line='mbinder_desktop_config.start("mbinder.desktop --next-profile")'
 defaults_line='require("default.hypr.omarchy")'
-monitors_line='require("hypr.monitors")'
-profiles_line='require("hypr.monitor-profiles")'
+legacy_line='require("hypr.monitor-profiles")'
+adopted_line='-- mbinder.desktop imported: require("hypr.monitor-profiles")'
 module_marker="-- Managed by mbinder.desktop's Hyprland integration."
 
 [[ -f $config_file && ! -L $config_file ]] || fail "Hyprland-Konfigurationsdatei fehlt oder ist ein Symlink: $config_file"
@@ -48,11 +53,12 @@ count_line() {
 
 capture_count=$(count_line "$capture_line")
 begin_count=$(count_line "$begin_line")
-finish_count=$(count_line "$finish_line")
+ordinary_finish=$(count_line "$finish_line")
+shortcut_finish=$(count_line "$shortcut_line")
 configured=false
-if [[ $capture_count == 1 && $begin_count == 1 && $finish_count == 1 ]]; then
+if [[ $capture_count == 1 && $begin_count == 1 && $((ordinary_finish + shortcut_finish)) == 1 ]]; then
     configured=true
-elif [[ $capture_count != 0 || $begin_count != 0 || $finish_count != 0 ]]; then
+elif [[ $capture_count != 0 || $begin_count != 0 || $ordinary_finish != 0 || $shortcut_finish != 0 ]]; then
     fail "Die Einträge für mbinder.desktop in $config_file sind unvollständig."
 fi
 
@@ -61,73 +67,137 @@ if [[ $action == status ]]; then
         printf 'Hyprland-Integration eingerichtet in %s\n' "$config_file"
         exit 0
     fi
-    if $configured || [[ -f $module_file ]]; then
-        fail "Hyprland-Integration unvollständig in $config_dir."
-    fi
-    fail "Hyprland-Integration nicht eingerichtet in $config_dir."
+    fail "Hyprland-Integration fehlt oder ist unvollständig in $config_dir."
 fi
 
-if [[ $action == install ]]; then
+legacy_count=$(count_line "$legacy_line")
+adopted_count=$(count_line "$adopted_line")
+if [[ $((legacy_count + adopted_count)) -gt 1 ]]; then
+    fail "Die alte Profilintegration ist nicht eindeutig: $config_file"
+fi
+
+if [[ $action == install || $action == import-legacy ]]; then
     [[ -f $module_source ]] || fail "Lua-Modul fehlt: $module_source"
-    if ! $configured && ! awk -v defaults="$defaults_line" -v monitors="$monitors_line" -v profiles="$profiles_line" '
-        $0 == defaults { before=NR; ++defaultsCount }
-        $0 == monitors { manual=NR; ++monitorsCount }
-        $0 == profiles { after=NR; ++profilesCount }
-        END { exit !(defaultsCount == 1 && monitorsCount == 1 && profilesCount == 1 && before < manual && manual < after) }
-    ' "$config_file"; then
-        fail "Die erwartete Reihenfolge der Omarchy- und Monitorprofile fehlt in $config_file."
+    [[ $(count_line "$defaults_line") == 1 ]] || fail "Der reguläre Omarchy-Ladepunkt fehlt in $config_file."
+fi
+
+with_legacy_rules=false
+if [[ $legacy_count == 1 ]]; then
+    with_legacy_rules=true
+fi
+
+if [[ $action == import-legacy ]]; then
+    command -v python3 >/dev/null && command -v lua >/dev/null || fail 'Für den Altimport werden Python 3 und Lua 5.4 benötigt.'
+    [[ -f $legacy_dir/aktiv ]] || fail 'Kein älteres Monitorprofil gefunden.'
+    if [[ -L $store ]] || { [[ -e $store ]] && ! cmp -s -- "$store" <(printf 'mbinder.desktop profiles 1\nactive\t\n'); }; then
+        fail 'Es sind bereits Profile vorhanden. Der Altimport überschreibt sie nicht.'
+    fi
+    if $dry_run; then
+        exec python3 "$source_dir/import-legacy.py" "$config_dir" "$legacy_dir" "$with_legacy_rules"
     fi
 fi
 
 if $dry_run; then
-    case "$action" in
-        install)
-            if ! $configured; then
-                printf 'Sicherung anlegen und drei Ladezeilen einfügen in %s\n' "$config_file"
-            fi
-            if ! cmp -s -- "$module_source" "$module_file"; then
-                printf 'Lua-Modul installieren unter %s\n' "$module_file"
-            fi
-            ;;
-        uninstall)
-            if $configured; then
-                printf 'Sicherung anlegen und drei Ladezeilen entfernen aus %s\n' "$config_file"
-            fi
-            if [[ -f $module_file ]]; then
-                printf 'Lua-Modul entfernen unter %s\n' "$module_file"
-            fi
-            ;;
-    esac
+    if [[ $action == install ]]; then
+        printf 'Lua-Integration für %s einrichten.\n' "$config_file"
+        if $with_legacy_rules; then
+            printf 'Die bisherigen Profile und das Tastenkürzel bleiben bis zum bestätigten Import aktiv.\n'
+        fi
+    else
+        printf 'App-Integration aus %s entfernen.\n' "$config_file"
+    fi
     exit 0
 fi
 
+rewrite_config() {
+    local ending=$finish_line
+    if [[ $shortcut_finish == 1 || $action == import-legacy && $legacy_count == 1 ]]; then
+        ending=$shortcut_line
+    fi
+    awk -v action="$action" -v capture="$capture_line" -v begin="$begin_line" -v finish="$finish_line" \
+        -v shortcut="$shortcut_line" -v ending="$ending" -v defaults="$defaults_line" \
+        -v legacy="$legacy_line" -v adopted="$adopted_line" '
+        $0 == capture || $0 == begin || $0 == finish || $0 == shortcut { next }
+        action == "import-legacy" && $0 == legacy { print adopted; next }
+        action == "uninstall" && $0 == adopted { print legacy; next }
+        action != "uninstall" && $0 == defaults { print capture; print begin }
+        { print }
+        END { if (action != "uninstall") print ending }
+    ' "$1"
+}
+
+reload_session() {
+    [[ -z ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && return 0
+    local reply errors
+    reply=$(hyprctl reload) && [[ $reply == ok ]] || return 1
+    errors=$(hyprctl configerrors) && [[ ! $errors =~ [^[:space:]] ]]
+}
+
+restore_file() {
+    local original=$1 destination=$2
+    if [[ -f $original ]]; then
+        local restored
+        restored=$(mktemp --tmpdir="${destination%/*}" '.mbinder-desktop.restore.XXXXXXXX') || return
+        cp -p -- "$original" "$restored" && mv -fT -- "$restored" "$destination"
+    else
+        rm -f -- "$destination"
+    fi
+}
+
 temporary_config=
 temporary_module=
+temporary_store=
+adoption_pending=false
+backup=
 cleanup() {
-    if [[ -n $temporary_config ]]; then rm -f -- "$temporary_config"; fi
-    if [[ -n $temporary_module ]]; then rm -f -- "$temporary_module"; fi
+    if $adoption_pending; then
+        restore_file "$backup_dir/hyprland.lua" "$config_file" || printf 'Konfiguration konnte nicht wiederhergestellt werden.\n' >&2
+        restore_file "$backup_dir/mbinder-desktop.lua" "$module_file" || printf 'Lua-Modul konnte nicht wiederhergestellt werden.\n' >&2
+        restore_file "$backup_dir/profiles.tsv" "$store" || printf 'Profildatei konnte nicht wiederhergestellt werden.\n' >&2
+        reload_session || printf 'Hyprland konnte die gesicherte Konfiguration nicht laden.\n' >&2
+    fi
+    for temporary in "$temporary_config" "$temporary_module" "$temporary_store"; do
+        if [[ -n $temporary ]]; then rm -f -- "$temporary"; fi
+    done
 }
 trap cleanup EXIT
+trap 'exit 1' INT TERM
 
-if { [[ $action == install ]] && ! $configured; } || { [[ $action == uninstall ]] && $configured; }; then
+if [[ $action == import-legacy ]]; then
+    mkdir -p -- "$store_dir"
+    exec {legacy_lock}>>"$legacy_dir/lock"
+    exec {store_lock}>>"$store_dir/lock"
+    flock -w 2 "$legacy_lock" && flock -w 2 "$store_lock" || fail 'Ein Monitorprofil wird gerade geändert.'
+    if [[ -L $store ]] || { [[ -e $store ]] && ! cmp -s -- "$store" <(printf 'mbinder.desktop profiles 1\nactive\t\n'); }; then
+        fail 'Es sind bereits Profile vorhanden. Der Altimport überschreibt sie nicht.'
+    fi
+    temporary_store=$(mktemp --tmpdir="$store_dir" '.profiles.XXXXXXXX')
+    python3 "$source_dir/import-legacy.py" "$config_dir" "$legacy_dir" "$with_legacy_rules" "$temporary_store"
+    backup_dir=$(mktemp -d --tmpdir="$store_dir" 'legacy-backup.XXXXXXXX')
+    for previous in "$config_file" "$module_file" "$config_dir/monitor-profiles.lua" "$store" \
+        "$legacy_dir/aktiv" "$legacy_dir/mbinder.desktop-home.tsv" "$legacy_dir/mbinder.desktop-work.tsv" \
+        "$legacy_dir/mbinder.desktop-arbeit.tsv" "$HOME/.local/bin/monitorprofil"; do
+        if [[ -f $previous ]]; then cp -p -- "$previous" "$backup_dir/"; fi
+    done
+    printf 'Sicherung: %s\n' "$backup_dir"
+fi
+
+temporary_config=$(mktemp --tmpdir="$config_dir" '.mbinder-desktop.config.XXXXXXXX')
+rewrite_config "$config_file" > "$temporary_config"
+chmod --reference="$config_file" -- "$temporary_config"
+if [[ $action == import-legacy ]]; then
+    cmp -s -- "$config_file" "$backup_dir/hyprland.lua" || fail 'Die Hyprland-Konfiguration wurde während des Imports geändert.'
+    adoption_pending=true
+elif ! cmp -s -- "$temporary_config" "$config_file"; then
     backup=$(mktemp -- "$config_file.mbinder-desktop.XXXXXXXX.bak")
     cp -p -- "$config_file" "$backup"
-    temporary_config=$(mktemp --tmpdir="$config_dir" '.mbinder-desktop.config.XXXXXXXX')
-    awk -v action="$action" -v capture="$capture_line" -v begin="$begin_line" -v finish="$finish_line" \
-        -v defaults="$defaults_line" -v profiles="$profiles_line" '
-        action == "uninstall" && ($0 == capture || $0 == begin || $0 == finish) { next }
-        action == "install" && $0 == defaults { print capture; print begin }
-        { print }
-        action == "install" && $0 == profiles { print finish }
-    ' "$backup" > "$temporary_config"
-    chmod --reference="$backup" -- "$temporary_config"
     printf 'Sicherung: %s\n' "$backup"
 fi
 
-if [[ $action == install ]] && ! cmp -s -- "$module_source" "$module_file"; then
+if [[ $action != uninstall ]] && ! cmp -s -- "$module_source" "$module_file"; then
     temporary_module=$(mktemp --tmpdir="$config_dir" '.mbinder-desktop.module.XXXXXXXX')
     install -m 0644 -- "$module_source" "$temporary_module"
-    if [[ -f $module_file ]]; then
+    if [[ $action == install && -f $module_file ]]; then
         backup_module=$(mktemp -- "$module_file.mbinder-desktop.XXXXXXXX.bak")
         cp -p -- "$module_file" "$backup_module"
         printf 'Sicherung: %s\n' "$backup_module"
@@ -135,17 +205,27 @@ if [[ $action == install ]] && ! cmp -s -- "$module_source" "$module_file"; then
     mv -fT -- "$temporary_module" "$module_file"
 fi
 
-if [[ -n $temporary_config ]]; then
-    cmp -s -- "$config_file" "$backup" || fail "Die Konfiguration wurde während des Vorgangs geändert: $config_file"
+if [[ $action == import-legacy ]]; then
+    mv -fT -- "$temporary_store" "$store"
+fi
+if ! cmp -s -- "$temporary_config" "$config_file"; then
+    if [[ -n $backup ]]; then
+        cmp -s -- "$config_file" "$backup" || fail 'Die Hyprland-Konfiguration wurde während des Vorgangs geändert.'
+    fi
     mv -fT -- "$temporary_config" "$config_file"
 fi
 
-if [[ $action == uninstall && -f $module_file ]]; then
-    rm -- "$module_file"
-fi
-
-if [[ $action == install ]]; then
-    printf 'Hyprland-Integration eingerichtet in %s\n' "$config_dir"
-else
-    printf 'Hyprland-Integration entfernt aus %s\n' "$config_dir"
-fi
+case "$action" in
+    uninstall)
+        if [[ -f $module_file ]]; then rm -- "$module_file"; fi
+        printf 'Hyprland-Integration entfernt aus %s\n' "$config_dir"
+        ;;
+    install)
+        printf 'Hyprland-Integration eingerichtet in %s\n' "$config_dir"
+        ;;
+    import-legacy)
+        reload_session || fail 'Hyprland hat die Übernahme nicht geladen. Die vorhandene Konfiguration wird wiederhergestellt.'
+        adoption_pending=false
+        printf 'Monitorprofile übernommen.\n'
+        ;;
+esac

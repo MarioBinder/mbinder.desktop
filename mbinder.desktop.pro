@@ -8,6 +8,7 @@ HEADERS += \
     src/backend.h \
     src/monitorlayout.h \
     src/preview.h \
+    src/profiles.h \
     src/theme.h \
     src/translator.h
 
@@ -16,6 +17,7 @@ SOURCES += \
     src/backend.cpp \
     src/monitorlayout.cpp \
     src/preview.cpp \
+    src/profiles.cpp \
     src/theme.cpp \
     src/translator.cpp
 

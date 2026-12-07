@@ -6,11 +6,19 @@
 
 Anzeigeeinstellungen für Omarchy und Hyprland. Im App-Launcher nach `mbinder.desktop` suchen. Im Diagramm stehen Nummer und Anschluss der aktiven Monitore. Die Monitore lassen sich dort verschieben. Daneben stehen die Auflösungen und Bildwiederholraten des gewählten Monitors. „Monitore identifizieren“ blendet Nummer und Anschluss für fünf Sekunden auf den Bildschirmen ein.
 
-„Übernehmen“ öffnet eine 15 Sekunden lange Vorschau. „Beibehalten“ speichert die Anordnung im aktiven Profil. Bei Zeitablauf oder Abbruch lädt Hyprland die gespeicherte Anordnung. Die Profilknöpfe und `Super + Alt + P` verwenden den vorhandenen Umschalter `monitorprofil`.
+Unter „Profile verwalten“ lassen sich Anordnungen anlegen, umbenennen, duplizieren und löschen. Ein neues Profil übernimmt die aktuelle Anordnung. Gespeicherte Profile können auch bearbeitet werden, wenn die zugehörigen Monitore gerade getrennt sind.
+
+„Übernehmen“ und „Aktivieren“ starten eine Vorschau für 15 Sekunden. „Beibehalten“ bestätigt die Anordnung. Bei Zeitablauf oder Abbruch stellt Hyprland den vorherigen Stand wieder her. „Profil speichern“ legt Änderungen für später ab.
+
+## Profilverwaltung
+
+![Home und Work in der Profilverwaltung](docs/profile-management.png)
+
+![Dialog zum Speichern der aktuellen Anordnung als neues Profil](docs/new-profile.png)
 
 ## Bauen und installieren
 
-Die App setzt Omarchy mit Lua-basiertem Hyprland, die bestehenden Module `hypr.monitors` und `hypr.monitor-profiles` sowie den Profilumschalter `~/.local/bin/monitorprofil` voraus. Der Umschalter akzeptiert `home` und `work`. Für die Tests werden Lua und Python 3 benötigt.
+Die App braucht Omarchy 4.6 mit Lua-basiertem Hyprland ab 0.57. Getestet wurde mit Hyprland 0.57.2. Zum Bauen brauchst du Qt 6 Base, Declarative und Wayland, LayerShellQt, einen C++20-Compiler, `qmake6` und `make`. Die Tests brauchen zusätzlich Lua und Python 3.
 
 ```sh
 ./bin/build
@@ -19,9 +27,15 @@ Die App setzt Omarchy mit Lua-basiertem Hyprland, die bestehenden Module `hypr.m
 ./bin/install
 ```
 
-`./bin/install` baut und installiert ein lokales Arch-Paket. `./bin/install --user` installiert die App für das eigene Konto. Beide Varianten kopieren das Lua-Modul nach `~/.config/hypr/` und binden es in die vorhandene `hyprland.lua` ein. Die Einrichtung legt eine Sicherung an. Vorhandene Monitorprofile und der Umschalter werden weiterverwendet.
+`./bin/install` baut und installiert ein lokales Arch-Paket. `./bin/install --user` installiert die App für das eigene Konto. Beide Varianten sichern die Hyprland-Konfiguration, binden das Lua-Modul ein und laden Hyprland neu. Die Profile liegen unter `${XDG_STATE_HOME:-$HOME/.local/state}/mbinder.desktop/profiles.tsv`.
 
-Die gespeicherten Werte liegen unter `${XDG_STATE_HOME:-$HOME/.local/state}/monitorprofile/mbinder.desktop-home.tsv` und `mbinder.desktop-work.tsv`. Die App liest auch Arbeitslayouts aus älteren Versionen. Bei systemweiter Installation entfernt `/usr/share/mbinder.desktop/integration/setup uninstall` die Lua-Anbindung. Bei einer Benutzerinstallation liegt der Befehl unter `${XDG_DATA_HOME:-$HOME/.local/share}/mbinder.desktop/integration/setup`. Danach Hyprland neu laden.
+Bei systemweiter Installation entfernt `/usr/share/mbinder.desktop/integration/setup uninstall` die Anbindung. Bei einer Installation für das eigene Konto liegt `setup` unter `${XDG_DATA_HOME:-$HOME/.local/share}/mbinder.desktop/integration`. Danach Hyprland mit `hyprctl reload` neu laden. Die gespeicherten Profile bleiben erhalten.
+
+## Home und Work übernehmen
+
+Wenn du bereits Home und Work nutzt, öffne „Profile verwalten“ und dann „Alte Profile importieren“. Die Vorschau zeigt die gespeicherten Anordnungen und die Monitorregeln aus deiner bisherigen Lua-Datei. Der Import braucht Lua 5.4 und Python 3 und legt vor der Übernahme eine Sicherung an.
+
+Im Quellverzeichnis zeigt `./integration/setup import-legacy --dry-run` dieselbe Vorschau im Terminal. Mit `./integration/setup import-legacy` bestätigst du den Import. Eine vorhandene Belegung von `Super + Alt + P` testet danach das nächste gespeicherte Profil und fragt, ob du es behalten willst. Für eine eigene Tastenbelegung kannst du `mbinder.desktop --next-profile` in Hyprland hinterlegen.
 
 ## Tastenkürzel
 

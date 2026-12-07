@@ -12,6 +12,8 @@ case "${1:-}" in
         install -Dm644 "$root/pkgbuild/mbinder.desktop.png" "$data/icons/hicolor/96x96/apps/mbinder.desktop.png"
         install -Dm755 "$root/integration/setup" "$data/mbinder.desktop/integration/setup"
         install -Dm644 "$root/integration/mbinder-desktop.lua" "$data/mbinder.desktop/integration/mbinder-desktop.lua"
+        install -Dm644 "$root/integration/import-legacy.py" "$data/mbinder.desktop/integration/import-legacy.py"
+        install -Dm644 "$root/integration/inspect-legacy.lua" "$data/mbinder.desktop/integration/inspect-legacy.lua"
         integration="$data/mbinder.desktop/integration/setup"
         ;;
     '')

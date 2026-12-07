@@ -1,10 +1,11 @@
 pkgname=mbinder.desktop
-pkgver=0.1.0
-pkgrel=3
+pkgver=0.2.0
+pkgrel=1
 pkgdesc='Display arrangement and monitor profiles for Omarchy'
 arch=('x86_64')
 license=('MIT')
 depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'layer-shell-qt' 'hyprland')
+optdepends=('python: import existing Home and Work display profiles' 'lua: inspect the old monitor rules during import')
 makedepends=('gcc' 'make')
 options=('!debug')
 source=()
@@ -23,4 +24,6 @@ package() {
     install -Dm644 pkgbuild/mbinder.desktop.desktop "$pkgdir/usr/share/applications/mbinder.desktop.desktop"
     install -Dm755 integration/setup "$pkgdir/usr/share/mbinder.desktop/integration/setup"
     install -Dm644 integration/mbinder-desktop.lua "$pkgdir/usr/share/mbinder.desktop/integration/mbinder-desktop.lua"
+    install -Dm644 integration/import-legacy.py "$pkgdir/usr/share/mbinder.desktop/integration/import-legacy.py"
+    install -Dm644 integration/inspect-legacy.lua "$pkgdir/usr/share/mbinder.desktop/integration/inspect-legacy.lua"
 }

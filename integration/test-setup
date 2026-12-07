@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+integration_dir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+fixture=$(mktemp -d)
+trap 'rm -rf -- "$fixture"' EXIT
+export HOME="$fixture/home"
+export XDG_CONFIG_HOME="$fixture/config"
+export XDG_STATE_HOME="$fixture/state"
+export HYPRLAND_INSTANCE_SIGNATURE=fixture
+export PATH="$fixture/bin:$PATH"
+export TEST_RELOAD_ERROR="$fixture/reload-error"
+config="$XDG_CONFIG_HOME/hypr"
+legacy="$XDG_STATE_HOME/monitorprofile"
+store="$XDG_STATE_HOME/mbinder.desktop/profiles.tsv"
+mkdir -p -- "$config" "$legacy" "$fixture/bin" "$HOME"
+
+cat > "$fixture/bin/hyprctl" <<'SH'
+#!/bin/bash
+case "$*" in
+    '-j monitors all') printf '[]\n' ;;
+    'reload') printf 'ok\n' ;;
+    'configerrors')
+        if [[ -f $TEST_RELOAD_ERROR ]]; then
+            rm -- "$TEST_RELOAD_ERROR"
+            printf 'fixture config error\n'
+        fi
+        ;;
+    *) exit 2 ;;
+esac
+SH
+chmod +x -- "$fixture/bin/hyprctl"
+
+cat > "$config/hyprland.lua" <<'LUA'
+require("default.hypr.omarchy")
+require("hypr.monitors")
+require("hypr.bindings")
+require("default.hypr.toggles")
+-- End of the regular configuration.
+LUA
+cp -- "$config/hyprland.lua" "$fixture/stock.lua"
+"$integration_dir/setup" install --dry-run
+cmp -- "$fixture/stock.lua" "$config/hyprland.lua"
+"$integration_dir/setup" install
+"$integration_dir/setup" install
+"$integration_dir/setup" status
+[[ $(tail -n1 -- "$config/hyprland.lua") == 'mbinder_desktop_config.start()' ]]
+[[ ! -e $store && ! -e $HOME/.local/bin/monitorprofil ]]
+"$integration_dir/setup" uninstall
+cmp -- "$fixture/stock.lua" "$config/hyprland.lua"
+
+cat > "$config/hyprland.lua" <<'LUA'
+require("default.hypr.omarchy")
+require("hypr.monitors")
+require("hypr.monitor-profiles")
+require("hypr.bindings")
+require("default.hypr.toggles")
+LUA
+cat > "$config/monitors.lua" <<'LUA'
+hl.monitor({ output = "eDP-1", mode = "preferred", position = "320x1080", scale = 1.6, transform = 1 })
+hl.monitor({ output = "DP-3", mode = "preferred", position = "0x0", scale = 1 })
+hl.env("GDK_SCALE", "1")
+LUA
+cat > "$config/monitor-profiles.lua" <<'LUA'
+local state_dir = os.getenv("XDG_STATE_HOME") or os.getenv("HOME") .. "/.local/state"
+local file = io.open(state_dir .. "/monitorprofile/aktiv", "r")
+local profile = file:read("*l")
+file:close()
+
+local office = {"Fixture monitor OFFICE-001", "Fixture monitor OFFICE-002"}
+for index, monitor in ipairs(office) do
+    local output = "desc:" .. monitor
+    if profile == "arbeit" then
+        hl.monitor({ output = output, mode = "1920x1080@60", position = (1920 * index) .. "x1040", scale = 1 })
+    else
+        hl.monitor({ output = output, disabled = true })
+    end
+end
+local switch = os.getenv("HOME") .. "/.local/bin/monitorprofil"
+o.bind("SUPER + ALT + P", "Fixture shortcut", o.shell_quote(switch) .. " toggle")
+LUA
+printf 'arbeit\n' > "$legacy/aktiv"
+printf 'mbinder.desktop 1\neDP-1\t\t\t2560x1600@240.00\t123\t456\nDP-3\t\t\t1920x1080@60.00\t0\t0\n' > "$legacy/mbinder.desktop-home.tsv"
+"$integration_dir/setup" install
+cp -- "$config/hyprland.lua" "$fixture/legacy-with-module.lua"
+cp -- "$config/mbinder-desktop.lua" "$fixture/previous-module.lua"
+cp -- "$config/monitor-profiles.lua" "$fixture/original-profiles.lua"
+"$integration_dir/setup" import-legacy --dry-run > "$fixture/import-preview"
+rg -q 'Work: 0 gespeicherte Monitorlayouts, 2 persönliche Monitorregeln, 3 Monitore im Import' "$fixture/import-preview"
+cmp -- "$config/hyprland.lua" "$fixture/legacy-with-module.lua"
+[[ ! -e $store ]]
+
+printf '\nhl.env("UNSUPPORTED", "1")\n' >> "$config/monitor-profiles.lua"
+if "$integration_dir/setup" import-legacy --dry-run >/dev/null 2>&1; then
+    printf 'An unsupported Lua operation was accepted.\n' >&2
+    exit 1
+fi
+cp -- "$fixture/original-profiles.lua" "$config/monitor-profiles.lua"
+
+touch -- "$TEST_RELOAD_ERROR"
+if "$integration_dir/setup" import-legacy; then
+    printf 'A failed Hyprland reload was accepted.\n' >&2
+    exit 1
+fi
+cmp -- "$config/hyprland.lua" "$fixture/legacy-with-module.lua"
+cmp -- "$config/mbinder-desktop.lua" "$fixture/previous-module.lua"
+[[ ! -e $store ]]
+
+"$integration_dir/setup" import-legacy
+rg -qx 'mbinder_desktop_config.start\("mbinder\.desktop --next-profile"\)' "$config/hyprland.lua"
+if rg -qx 'require\("hypr\.monitor-profiles"\)' "$config/hyprland.lua"; then
+    printf 'The old profile module is still active.\n' >&2
+    exit 1
+fi
+python3 - "$store" <<'PY'
+import sys
+from pathlib import Path
+
+header, active, *entries = Path(sys.argv[1]).read_text().splitlines()
+assert header == "mbinder.desktop profiles 1" and active == "active\twork"
+rows = [entry.split("\t") for entry in entries if entry.startswith("output\t")]
+assert all(len(row) == 13 for row in rows)
+assert sum(row[1] == "home" and row[11] == "0" for row in rows) == 2
+office = [row for row in rows if row[1] == "work" and row[2].startswith("legacy-")]
+assert [row[7] for row in office] == ["1920", "3840"]
+assert all(row[6] == "1920x1080@60.00" and row[12] == "1920x1080@60.00Hz" for row in office)
+assert [row[2] for row in rows if row[1] == "work" and not row[2].startswith("legacy-")] == ["eDP-1"]
+laptop = next(row for row in rows if row[1] == "work" and row[2] == "eDP-1")
+assert laptop[6:12] == ["2560x1600@240.00", "320", "1080", "1.6", "1", "1"]
+PY
+
+if "$integration_dir/setup" import-legacy >/dev/null 2>&1; then
+    printf 'Repeating an import would overwrite saved profiles.\n' >&2
+    exit 1
+fi
+cmp -- "$config/monitor-profiles.lua" "$fixture/original-profiles.lua"
+[[ $(<"$legacy/aktiv") == arbeit ]]
+"$integration_dir/setup" uninstall
+rg -qx 'require\("hypr\.monitor-profiles"\)' "$config/hyprland.lua"
+[[ -f $store ]]
+
+# The old German filename remains readable. A canonical Work file takes precedence.
+office_description=$(printf 'Fixture monitor OFFICE-001' | od -An -tx1 | tr -d ' \n')
+office_serial=$(printf 'OFFICE-001' | od -An -tx1 | tr -d ' \n')
+printf 'mbinder.desktop 1\nDP-1\t%s\t%s\t1920x1080@59.94\t1000\t200\n' \
+    "$office_description" "$office_serial" > "$legacy/mbinder.desktop-arbeit.tsv"
+mv -- "$store" "$fixture/work-without-tsv.tsv"
+"$integration_dir/setup" import-legacy
+awk -F '\t' '$1 == "output" && $2 == "work" && $3 == "DP-1" && $7 == "1920x1080@59.94" && $8 == 1000 { found = 1 } END { exit !found }' "$store"
+"$integration_dir/setup" uninstall
+
+printf 'mbinder.desktop 1\nDP-1\t%s\t%s\t1920x1080@60.00\t2000\t200\n' \
+    "$office_description" "$office_serial" > "$legacy/mbinder.desktop-work.tsv"
+mv -- "$store" "$fixture/work-with-legacy-tsv.tsv"
+"$integration_dir/setup" import-legacy
+awk -F '\t' '$1 == "output" && $2 == "work" && $3 == "DP-1" && $7 == "1920x1080@60.00" && $8 == 2000 { found = 1 } END { exit !found }' "$store"
+
+python3 - "$integration_dir/import-legacy.py" <<'PY'
+import runpy
+import sys
+
+namespace = runpy.run_path(sys.argv[1])
+inherit = namespace["builtin_work_layout"]
+Geometry, Rule = namespace["Geometry"], namespace["Rule"]
+panel = dict(name="LVDS-1", description="Built-in", serial="", width=1920, height=1080,
+             refreshRate=60.0, availableModes=["1920x1080@60.00Hz", "1280x720@60.00Hz"])
+base = [Rule("LVDS-1", "1280x720@60", "-1280x25", "1", "", "")]
+saved = {"home": [], "work": []}
+assert inherit(base, saved, [], [panel], "work") == [Geometry("LVDS-1", "Built-in", "", "1280x720@60.00", -1280, 25)]
+assert not inherit(base, saved, [Rule("LVDS-1", "", "", "", "", "1")], [panel], "work")
+assert not inherit(base, saved, [], [dict(panel, availableModes=["1920x1080@60.00Hz"])], "work")
+assert not inherit([Rule("LVDS-1", "preferred", "auto", "1", "", "")], saved, [], [panel], "work")
+assert not inherit(base, dict(saved, work=[Geometry("LVDS-1", "Built-in", "", "1920x1080@60.00", 0, 0)]), [], [panel], "work")
+preferred = [Rule("LVDS-1", "preferred", "-1280x25", "1", "", "")]
+home = dict(saved, home=[Geometry("LVDS-1", "Built-in", "", "1280x720@60.00", 0, 0)])
+assert inherit(preferred, home, [], [panel], "work")[0].mode == "1920x1080@60.00"
+assert inherit(preferred, home, [], [panel], "home")[0].mode == "1280x720@60.00"
+PY

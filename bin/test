@@ -6,5 +6,11 @@ cd "$root/build/tests"
 qmake6 "$root/tests/monitorlayout.pro"
 make -j"${BUILD_JOBS:-4}"
 ./monitorlayout-tests
+mkdir -p "$root/build/profile-tests"
+cd "$root/build/profile-tests"
+qmake6 "$root/tests/profiles.pro"
+make -j"${BUILD_JOBS:-4}"
+./profile-tests
+"$root/integration/test-setup"
 "$root/integration/test"
 python3 "$root/tests/preview.py"

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QLocalServer>
 #include <QObject>
 #include <QTimer>
@@ -11,6 +12,8 @@ class Preview : public QObject {
 public:
     explicit Preview(QObject* parent = nullptr);
     bool start(const QString& profile, const QJsonArray& baseline, const QJsonArray& changes);
+    bool switchTo(const QString& active, const QString& target, const QJsonArray& baseline,
+                  bool deletePrevious = false);
     void confirm();
     void cancel();
 
@@ -19,6 +22,7 @@ signals:
     void finished(bool kept, const QString& message);
 
 private:
+    bool startRequest(const QJsonObject& request);
     void acceptWorker();
     void readWorker();
     void sendCommand(const QByteArray& command);

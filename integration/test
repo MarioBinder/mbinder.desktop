@@ -183,3 +183,4 @@ cmp -- "$fixture/original.lua" "$XDG_CONFIG_HOME/hypr/hyprland.lua"
 [[ ! -e $XDG_CONFIG_HOME/hypr/mbinder-desktop.lua ]]
 [[ -f $XDG_STATE_HOME/monitorprofile/mbinder.desktop-arbeit.tsv ]]
 [[ -f $XDG_STATE_HOME/monitorprofile/mbinder.desktop-work.tsv ]]
+"$integration_dir/test-setup"

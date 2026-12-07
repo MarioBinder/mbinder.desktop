@@ -20,7 +20,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("mbinder.desktop"));
-    app.setApplicationVersion(QStringLiteral("0.1.0"));
+    app.setApplicationVersion(QStringLiteral("0.2.0"));
     app.setDesktopFileName(QStringLiteral("mbinder.desktop"));
     app.setWindowIcon(QIcon(QStringLiteral(":/icon.png")));
     QQuickStyle::setStyle(QStringLiteral("Material"));
@@ -29,9 +29,12 @@ int main(int argc, char *argv[]) {
     app.installTranslator(&translator);
     Theme theme;
     Backend backend(theme);
+    if (app.arguments().contains(QStringLiteral("--next-profile")))
+        backend.requestNextProfile();
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlApplicationEngine::retranslate);
     QObject::connect(&translator, &Translator::changed, &backend, &Backend::monitorsChanged);
+    QObject::connect(&translator, &Translator::changed, &backend, &Backend::profileChanged);
     engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
     engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
     engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));

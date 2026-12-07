@@ -4,7 +4,7 @@
 
 #include <LayerShellQt/Window>
 #include <QDir>
-#include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonDocument>
 #include <QLocale>
@@ -13,15 +13,44 @@
 #include <QScreen>
 #include <QSet>
 #include <QStandardPaths>
+#include <QUuid>
 #include <algorithm>
 #include <limits>
 #include <utility>
 
 using MonitorLayout::Mode;
 
-static QString profileDirectory() {
-    const QString state = qEnvironmentVariable("XDG_STATE_HOME");
-    return (state.isEmpty() ? QDir::homePath() + "/.local/state" : state) + "/monitorprofile";
+static QString legacyDirectory() {
+    return QFileInfo(Profiles::directory()).absolutePath() + "/monitorprofile";
+}
+
+static QString setupProgram() {
+    return QStandardPaths::locate(QStandardPaths::GenericDataLocation, "mbinder.desktop/integration/setup");
+}
+
+static QString profileId() {
+    return QUuid::createUuid().toString(QUuid::Id128);
+}
+
+static QJsonObject liveMatch(const QJsonObject &saved, const QJsonArray &current, bool *ambiguous = nullptr) {
+    QJsonObject match;
+    const auto description = saved.value("description");
+    const bool identifiable = !saved.value("serial").toString().isEmpty();
+    for (const auto &entry : current) {
+        const auto output = entry.toObject();
+        if (description != output.value("description"))
+            continue;
+        if (identifiable ? output.value("serial") != saved.value("serial")
+                         : output.value("name") != saved.value("name"))
+            continue;
+        if (!match.isEmpty()) {
+            if (ambiguous)
+                *ambiguous = true;
+            return {};
+        }
+        match = output;
+    }
+    return match;
 }
 
 static bool editable(const QJsonObject &output) {
@@ -55,8 +84,7 @@ static bool sameLayout(const QJsonArray &left, const QJsonArray &right) {
 }
 
 Backend::Backend(Theme &theme, QObject *parent)
-    : QObject(parent), m_theme(theme), m_profile(activeProfile()),
-      m_hyprctl(QStandardPaths::findExecutable("hyprctl")) {
+    : QObject(parent), m_theme(theme), m_hyprctl(QStandardPaths::findExecutable("hyprctl")) {
     m_probeTimeout.setSingleShot(true);
     m_probeTimeout.setInterval(3000);
     connect(&m_probeTimeout, &QTimer::timeout, &m_probe, &QProcess::kill);
@@ -66,24 +94,17 @@ Backend::Backend(Theme &theme, QObject *parent)
     });
     connect(&m_probe, &QProcess::finished, this, [this](int, QProcess::ExitStatus) { readSnapshot(); });
 
-    m_switchTimeout.setSingleShot(true);
-    m_switchTimeout.setInterval(8000);
-    connect(&m_switchTimeout, &QTimer::timeout, &m_switch, &QProcess::kill);
-    connect(&m_switch, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) {
-            m_switchTimeout.stop();
-            setPhase(QStringLiteral("idle"));
-            setMessage(tr("Der Profilwechsel konnte nicht gestartet werden."), true);
-        }
+    m_importTimeout.setSingleShot(true);
+    m_importTimeout.setInterval(15000);
+    connect(&m_importTimeout, &QTimer::timeout, &m_import, &QProcess::kill);
+    connect(&m_import, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            finishImport(false, tr("Der Profilimport konnte nicht gestartet werden."));
     });
-    connect(&m_switch, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
-        m_switchTimeout.stop();
-        if (code != 0 || status != QProcess::NormalExit) {
-            const auto details = QString::fromUtf8(m_switch.readAllStandardError()).trimmed();
-            setMessage(details.isEmpty() ? tr("Der Profilwechsel wurde nicht bestätigt.") : details, true);
-        }
-        setPhase(QStringLiteral("idle"));
-        refresh();
+    connect(&m_import, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        const bool ok = code == 0 && status == QProcess::NormalExit;
+        finishImport(ok, QString::fromUtf8(ok ? m_import.readAllStandardOutput()
+                                               : m_import.readAllStandardError()).trimmed());
     });
 
     m_refreshDelay.setSingleShot(true);
@@ -99,13 +120,11 @@ Backend::Backend(Theme &theme, QObject *parent)
         m_reconnectDelay.start();
     });
     connect(&m_events, &QLocalSocket::errorOccurred, this, [this] { m_reconnectDelay.start(); });
-    if (QDir(profileDirectory()).exists()) {
-        m_profileWatcher.addPath(profileDirectory());
-        connect(&m_profileWatcher, &QFileSystemWatcher::directoryChanged, this, [this] {
-            if (activeProfile() != m_profile)
-                externalChange();
-        });
+    if (QDir().mkpath(Profiles::directory())) {
+        m_profileWatcher.addPath(Profiles::directory());
+        connect(&m_profileWatcher, &QFileSystemWatcher::directoryChanged, this, &Backend::queueRefresh);
     }
+    loadProfiles();
 
     m_countdown.setInterval(100);
     connect(&m_countdown, &QTimer::timeout, this, [this] {
@@ -140,7 +159,7 @@ Backend::~Backend() {
     m_events.disconnect(this);
     m_events.abort();
     clearIdentification();
-    for (auto *process : {&m_probe, &m_switch}) {
+    for (auto *process : {&m_probe, &m_import}) {
         process->disconnect(this);
         if (process->state() != QProcess::NotRunning) {
             process->kill();
@@ -149,14 +168,65 @@ Backend::~Backend() {
     }
 }
 
-QString Backend::activeProfile() {
-    QFile file(profileDirectory() + "/aktiv");
-    if (file.open(QIODevice::ReadOnly)) {
-        const auto profile = file.readLine().trimmed();
-        if (profile == "work" || profile == "arbeit")
-            return QStringLiteral("work");
+QString Backend::label(const QString &id) const {
+    if (const auto *saved = Profiles::find(m_profiles, id))
+        return saved->name;
+    return tr("Standard");
+}
+
+QVariantList Backend::profiles() const {
+    QVariantList list;
+    for (const auto &saved : m_profiles.profiles) {
+        qsizetype disabled = 0;
+        for (const auto &output : saved.outputs)
+            disabled += output.toObject().value("disabled").toBool();
+        list.append(QVariantMap{{"id", saved.id}, {"name", saved.name},
+                                {"monitorCount", saved.outputs.size() - disabled}, {"disabledCount", disabled},
+                                {"active", saved.id == profile()}});
     }
-    return QStringLiteral("home");
+    return list;
+}
+
+bool Backend::legacyAvailable() const {
+    const QDir legacy(legacyDirectory());
+    return m_storeReadable && m_profiles.profiles.isEmpty() && !QFileInfo::exists(Profiles::statePath())
+        && !setupProgram().isEmpty()
+        && (legacy.exists("aktiv") || !legacy.entryList({"mbinder.desktop-*.tsv"}, QDir::Files).isEmpty());
+}
+
+bool Backend::loadProfiles() {
+    Profiles::State next;
+    QString error;
+    if (!Profiles::load(next, &error)) {
+        m_storeReadable = false;
+        setMessage(error, true);
+        return false;
+    }
+    m_storeReadable = true;
+    if (Profiles::encode(next) == Profiles::encode(m_profiles))
+        return true;
+    m_profiles = std::move(next);
+    emit profilesChanged();
+    emit profileChanged();
+    emit editorChanged();
+    return true;
+}
+
+bool Backend::changeProfiles(const std::function<bool(Profiles::State &, QString &)> &change) {
+    Profiles::Lock lock;
+    if (!lock.acquire()) {
+        setMessage(tr("Die Profile werden gerade geändert."), true);
+        return false;
+    }
+    Profiles::State next;
+    QString error;
+    if (!Profiles::load(next, &error) || !change(next, error) || !Profiles::save(next, &error)) {
+        setMessage(error, true);
+        return false;
+    }
+    loadProfiles();
+    setMessage({});
+    return true;
 }
 
 void Backend::refresh() {
@@ -193,23 +263,20 @@ void Backend::readSnapshot() {
         loadFailed(tr("Die Monitore konnten nicht aus der Hyprland-Sitzung gelesen werden."));
         return;
     }
-    const QString profile = activeProfile();
-    const bool profileChangedNow = m_profile != profile;
+    const auto beforeProfile = profile();
+    loadProfiles();
+    const bool profileChangedNow = beforeProfile != profile();
     const auto next = json.array();
     const bool wasAvailable = m_available;
-    const bool discardDraft = dirty() && (profileChangedNow || !sameLayout(m_live, next));
+    const bool discardDraft = m_editor.isEmpty() && dirty() && (profileChangedNow || !sameLayout(m_live, next));
     m_live = next;
     m_available = true;
-    if (profileChangedNow) {
-        m_profile = profile;
-        emit profileChanged();
-    }
     if (!wasAvailable)
         emit availableChanged();
     if (discardDraft) {
         resetDraft();
         setMessage(tr("Die Anzeige oder das Profil hat sich geändert. Der Entwurf wurde verworfen."));
-    } else if (profileChangedNow) {
+    } else if (profileChangedNow && m_editor.isEmpty()) {
         resetDraft();
     }
     emit monitorsChanged();
@@ -217,6 +284,8 @@ void Backend::readSnapshot() {
     setPhase(QStringLiteral("idle"));
     if (m_queuedRefresh)
         queueRefresh();
+    if (std::exchange(m_nextRequested, false))
+        nextProfile();
 }
 
 void Backend::reconnect() {
@@ -240,15 +309,7 @@ void Backend::onEvents() {
     if (m_eventBuffer.size() > 65536)
         m_eventBuffer.clear();
     if (changed)
-        externalChange();
-}
-
-void Backend::externalChange() {
-    if (m_phase == QStringLiteral("preview") || m_phase == QStringLiteral("applying")) {
-        m_previewInvalidated = true;
-        revert();
-    }
-    queueRefresh();
+        queueRefresh();
 }
 
 void Backend::queueRefresh() {
@@ -257,8 +318,27 @@ void Backend::queueRefresh() {
         m_refreshDelay.start();
 }
 
+QJsonArray Backend::sourceOutputs() const {
+    if (m_editor.isEmpty())
+        return m_live;
+    QJsonArray outputs;
+    for (const auto &value : m_editorOutputs) {
+        auto output = value.toObject();
+        const auto match = liveMatch(output, m_live);
+        output["savedConnector"] = output.value("name");
+        output["connector"] = match.isEmpty() ? output.value("name") : match.value("name");
+        output["connected"] = !match.isEmpty();
+        if (!match.isEmpty() && !match.value("availableModes").toArray().isEmpty())
+            output["availableModes"] = match.value("availableModes");
+        output["name"] = QStringLiteral("saved-%1").arg(outputs.size());
+        outputs.append(output);
+    }
+    return outputs;
+}
+
 QJsonObject Backend::original(const QString &name) const {
-    for (const auto &value : m_live) {
+    const auto source = sourceOutputs();
+    for (const auto &value : source) {
         const auto output = value.toObject();
         if (output.value("name").toString() == name)
             return output;
@@ -273,8 +353,9 @@ QJsonObject Backend::staged(const QString &name) const {
 
 QVector<QJsonObject> Backend::layout() const {
     QVector<QJsonObject> result;
-    result.reserve(m_live.size());
-    for (const auto &value : m_live) {
+    const auto source = sourceOutputs();
+    result.reserve(source.size());
+    for (const auto &value : source) {
         const auto output = value.toObject();
         const auto found = m_changes.constFind(output.value("name").toString());
         result.append(found == m_changes.cend() ? output : found.value());
@@ -309,7 +390,9 @@ QVariantList Backend::monitors() const {
         }
         const auto description = output.value("description").toString();
         result.append(QVariantMap{
-            {"name", name}, {"number", result.size() + 1}, {"model", output.value("model").toString(description)},
+            {"name", name}, {"connector", output.value("connector").toString(name)},
+            {"connected", output.value("connected").toBool(true)}, {"number", result.size() + 1},
+            {"model", output.value("model").toString().isEmpty() ? description : output.value("model").toString()},
             {"description", description}, {"x", output.value("x").toInt()}, {"y", output.value("y").toInt()},
             {"logicalWidth", qMax(0, size.width())}, {"logicalHeight", qMax(0, size.height())},
             {"scale", output.value("scale").toDouble(1)}, {"transform", output.value("transform").toInt()},
@@ -322,7 +405,8 @@ QVariantList Backend::monitors() const {
 }
 
 bool Backend::canApply() const {
-    return m_phase == QStringLiteral("idle") && m_available && dirty() && !MonitorLayout::overlaps(layout());
+    return m_phase == QStringLiteral("idle") && m_storeReadable && (m_available || !m_editor.isEmpty())
+        && dirty() && !MonitorLayout::overlaps(layout());
 }
 
 QVariantMap Backend::snapPosition(const QString &name, int x, int y, int distance) const {
@@ -333,7 +417,7 @@ QVariantMap Backend::snapPosition(const QString &name, int x, int y, int distanc
 
 void Backend::moveMonitor(const QString &name, int x, int y, int distance) {
     auto output = staged(name);
-    if (!editable(output) || m_phase != QStringLiteral("idle") || !m_available)
+    if (!editable(output) || m_phase != QStringLiteral("idle") || (!m_available && m_editor.isEmpty()))
         return;
     const auto next = snapPosition(name, x, y, distance);
     output["x"] = next.value("x").toInt();
@@ -358,7 +442,7 @@ void Backend::setResolution(const QString &name, const QString &resolution) {
 
 void Backend::setMode(const QString &name, const QString &key) {
     auto output = staged(name);
-    if (!editable(output) || m_phase != QStringLiteral("idle") || !m_available)
+    if (!editable(output) || m_phase != QStringLiteral("idle") || (!m_available && m_editor.isEmpty()))
         return;
     const auto modes = MonitorLayout::availableModes(original(name));
     const auto mode = std::ranges::find_if(modes, [&](const Mode &candidate) { return candidate.key() == key; });
@@ -428,19 +512,254 @@ void Backend::discard() {
     publishDraft();
 }
 
-void Backend::switchProfile(const QString &profile) {
-    if (m_phase != QStringLiteral("idle") || dirty() || profile == m_profile || (profile != "home" && profile != "work"))
-        return;
-    const auto helper = QDir::homePath() + "/.local/bin/monitorprofil";
+bool Backend::createProfile(const QString &name) {
+    if (m_phase != "idle" || !m_available || !m_editor.isEmpty())
+        return false;
+    if (legacyAvailable()) {
+        setMessage(tr("Übernimm zuerst die vorhandenen Profile."), true);
+        return false;
+    }
+    const auto current = layout();
+    if (MonitorLayout::overlaps(current)) {
+        setMessage(tr("Die Monitore überlappen sich. Verschiebe sie, bis ihre Kanten frei sind."), true);
+        return false;
+    }
+    QJsonArray outputs;
+    bool active = false;
+    for (const auto &output : current) {
+        if (output.value("name").toString().isEmpty() || MonitorLayout::isMirrored(output))
+            continue;
+        active |= editable(output) && output.value("dpmsStatus").toBool(true);
+        outputs.append(output);
+    }
+    if (!active) {
+        setMessage(tr("Für ein Profil muss mindestens ein Monitor aktiv sein."), true);
+        return false;
+    }
+    return changeProfiles([&](Profiles::State &state, QString &) {
+        state.profiles.append(Profiles::Profile{profileId(), name.trimmed(), outputs});
+        return true;
+    });
+}
+
+bool Backend::renameProfile(const QString &id, const QString &name) {
+    if (m_phase != "idle")
+        return false;
+    return changeProfiles([&](Profiles::State &state, QString &error) {
+        auto *saved = Profiles::find(state, id);
+        if (!saved) {
+            error = tr("Das Profil ist nicht mehr vorhanden.");
+            return false;
+        }
+        saved->name = name.trimmed();
+        return true;
+    });
+}
+
+bool Backend::duplicateProfile(const QString &id, const QString &name) {
+    if (m_phase != "idle")
+        return false;
+    return changeProfiles([&](Profiles::State &state, QString &error) {
+        const auto *saved = Profiles::find(state, id);
+        if (!saved) {
+            error = tr("Das Profil ist nicht mehr vorhanden.");
+            return false;
+        }
+        state.profiles.append(Profiles::Profile{profileId(), name.trimmed(), saved->outputs});
+        return true;
+    });
+}
+
+bool Backend::deleteProfile(const QString &id) {
+    if (id.isEmpty() || m_phase != "idle" || !m_editor.isEmpty())
+        return false;
+    if (id == profile())
+        return beginSwitch({}, id);
+    return changeProfiles([&](Profiles::State &state, QString &error) {
+        if (state.active == id) {
+            error = tr("Das Profil ist inzwischen aktiv. Wähle zuerst ein anderes Profil.");
+            return false;
+        }
+        if (state.profiles.removeIf([&](const Profiles::Profile &saved) { return saved.id == id; }) != 1) {
+            error = tr("Das Profil ist nicht mehr vorhanden.");
+            return false;
+        }
+        return true;
+    });
+}
+
+bool Backend::editProfile(const QString &id) {
+    if (m_phase != "idle" || dirty() || !loadProfiles())
+        return false;
+    const auto *saved = Profiles::find(m_profiles, id);
+    if (!saved) {
+        setMessage(tr("Das Profil ist nicht mehr vorhanden."), true);
+        return false;
+    }
+    m_editor = id;
+    m_editorOutputs = saved->outputs;
+    resetDraft();
+    emit editorChanged();
+    publishDraft();
+    return true;
+}
+
+bool Backend::closeEditor() {
+    if (m_phase != "idle" || dirty())
+        return false;
+    m_editor.clear();
+    m_editorOutputs = {};
+    resetDraft();
+    emit editorChanged();
+    publishDraft();
+    return true;
+}
+
+bool Backend::saveProfile() {
+    if (m_editor.isEmpty() || !canApply()) {
+        if (!m_editor.isEmpty() && dirty() && MonitorLayout::overlaps(layout()))
+            setMessage(tr("Die Monitore überlappen sich. Verschiebe sie, bis ihre Kanten frei sind."), true);
+        return false;
+    }
+    QJsonArray outputs;
+    for (auto output : layout()) {
+        output["name"] = output.take("savedConnector");
+        output.remove("connected");
+        output.remove("connector");
+        outputs.append(output);
+    }
+    if (!changeProfiles([&](Profiles::State &state, QString &error) {
+        auto *saved = Profiles::find(state, m_editor);
+        if (!saved || saved->outputs != m_editorOutputs) {
+            error = tr("Das Profil wurde inzwischen geändert. Öffne es erneut.");
+            return false;
+        }
+        saved->outputs = outputs;
+        return true;
+    }))
+        return false;
+    const auto *updated = Profiles::find(m_profiles, m_editor);
+    if (updated)
+        m_editorOutputs = updated->outputs;
+    resetDraft();
+    publishDraft();
+    setMessage(tr("Profil gespeichert."));
+    return true;
+}
+
+bool Backend::switchProfile(const QString &id) {
+    return beginSwitch(id);
+}
+
+bool Backend::beginSwitch(const QString &id, const QString &removeId) {
+    if (m_phase != "idle" || !m_available || dirty() || !loadProfiles())
+        return false;
+    if (!removeId.isEmpty() && profile() != removeId) {
+        setMessage(tr("Das aktive Profil hat sich geändert. Prüfe die Auswahl erneut."), true);
+        return false;
+    }
+    if (legacyAvailable()) {
+        setMessage(tr("Übernimm zuerst die vorhandenen Profile."), true);
+        return false;
+    }
+    const auto *saved = Profiles::find(m_profiles, id);
+    if (!id.isEmpty() && !saved) {
+        setMessage(tr("Das Profil ist nicht mehr vorhanden."), true);
+        return false;
+    }
+    m_missingMonitors.clear();
+    m_ambiguousMonitors.clear();
+    if (saved) {
+        for (const auto &entry : saved->outputs) {
+            const auto output = entry.toObject();
+            bool ambiguous = false;
+            if (liveMatch(output, m_live, &ambiguous).isEmpty()) {
+                const auto model = output.value("model").toString();
+                auto &list = ambiguous ? m_ambiguousMonitors : m_missingMonitors;
+                list.append(model.isEmpty() ? output.value("name").toString() : model);
+            }
+        }
+    }
+    if (!m_editor.isEmpty())
+        closeEditor();
+    clearIdentification();
     setMessage({});
-    setPhase(QStringLiteral("switching"));
-    m_switchTimeout.start();
-    m_switch.start(helper, {profile});
+    m_target = id;
+    m_switching = true;
+    emit targetChanged();
+    setPhase(QStringLiteral("applying"));
+    if (!m_preview.switchTo(profile(), id, m_live, !removeId.isEmpty())) {
+        m_switching = false;
+        emit targetChanged();
+        setPhase(QStringLiteral("idle"));
+        setMessage(tr("Die Anzeigevorschau konnte nicht gestartet werden."), true);
+        return false;
+    }
+    return true;
+}
+
+void Backend::nextProfile() {
+    if (m_profiles.profiles.isEmpty())
+        return;
+    auto selected = std::ranges::find_if(m_profiles.profiles, [&](const Profiles::Profile &saved) {
+        return saved.id == profile();
+    });
+    if (selected == m_profiles.profiles.end() || ++selected == m_profiles.profiles.end())
+        selected = m_profiles.profiles.begin();
+    if (selected->id != profile())
+        switchProfile(selected->id);
+}
+
+void Backend::inspectLegacy() {
+    startImport(true);
+}
+
+bool Backend::importLegacy() {
+    return m_legacyReady && startImport(false);
+}
+
+bool Backend::startImport(bool dryRun) {
+    if (!legacyAvailable() || m_phase != "idle" || dirty() || m_import.state() != QProcess::NotRunning)
+        return false;
+    m_legacyDryRun = dryRun;
+    m_legacyReady = false;
+    m_legacySummary.clear();
+    emit legacySummaryChanged();
+    QStringList args{"import-legacy"};
+    if (dryRun)
+        args.append("--dry-run");
+    else
+        setPhase(QStringLiteral("switching"));
+    m_importTimeout.start();
+    m_import.start(setupProgram(), args);
+    return true;
+}
+
+void Backend::finishImport(bool success, const QString &output) {
+    m_importTimeout.stop();
+    const auto status = output.isEmpty() ? tr("Der Profilimport konnte nicht abgeschlossen werden.") : output;
+    if (m_legacyDryRun) {
+        m_legacySummary = status;
+        m_legacyReady = success;
+        emit legacySummaryChanged();
+        return;
+    }
+    setMessage(success ? tr("Vorhandene Profile übernommen.") : status, !success);
+    setPhase(QStringLiteral("idle"));
+    refresh();
 }
 
 void Backend::apply() {
+    if (!m_editor.isEmpty()) {
+        saveProfile();
+        return;
+    }
     if (!canApply())
         return;
+    if (legacyAvailable()) {
+        setMessage(tr("Übernimm zuerst die vorhandenen Profile."), true);
+        return;
+    }
     QJsonArray changes;
     for (auto output : std::as_const(m_changes)) {
         output["mode"] = MonitorLayout::currentMode(output).key();
@@ -448,9 +767,8 @@ void Backend::apply() {
     }
     clearIdentification();
     setMessage({});
-    m_previewInvalidated = false;
     setPhase(QStringLiteral("applying"));
-    if (!m_preview.start(m_profile, m_live, changes)) {
+    if (!m_preview.start(profile(), m_live, changes)) {
         setPhase(QStringLiteral("idle"));
         setMessage(tr("Die Anzeigevorschau konnte nicht gestartet werden."), true);
     }
@@ -477,10 +795,15 @@ void Backend::finishPreview(bool kept, const QString &message) {
     resetDraft();
     if (!message.isEmpty())
         setMessage(message, !kept);
-    else if (m_previewInvalidated)
-        setMessage(tr("Die Vorschau wurde wegen eines Profil- oder Anschlusswechsels beendet."));
+    else if (kept && m_switching)
+        setMessage(tr("Profil %1 aktiviert.").arg(label(m_target)));
     else
         setMessage(kept ? tr("Anzeigeeinstellungen gespeichert.") : tr("Vorherige Anzeigeeinstellungen geladen."));
+    m_switching = false;
+    m_target.clear();
+    m_missingMonitors.clear();
+    m_ambiguousMonitors.clear();
+    emit targetChanged();
     emit monitorsChanged();
     emit draftChanged();
     setPhase(QStringLiteral("idle"));
@@ -488,7 +811,7 @@ void Backend::finishPreview(bool kept, const QString &message) {
 }
 
 void Backend::identify() {
-    if (!m_available || m_phase != QStringLiteral("idle"))
+    if (!m_available || m_phase != QStringLiteral("idle") || !m_editor.isEmpty())
         return;
     clearIdentification();
     if (!QGuiApplication::platformName().startsWith("wayland")) {

@@ -12,5 +12,7 @@
     "The proposed display settings are invalid.": "Die gewählten Anzeigeeinstellungen sind ungültig.",
     "The display profile directory could not be opened.": "Der Ordner für die Monitorprofile konnte nicht geöffnet werden.",
     "Another display preview is already running.": "Es läuft bereits eine Anzeigevorschau.",
-    "The previous display settings could not be verified after reloading Hyprland.": "Die vorherigen Einstellungen konnten nach dem Neuladen von Hyprland nicht bestätigt werden."
+    "The previous display settings could not be verified after reloading Hyprland.": "Die vorherigen Einstellungen konnten nach dem Neuladen von Hyprland nicht bestätigt werden.",
+    "No usable displays match this profile.": "Für dieses Profil ist kein passender Monitor verfügbar.",
+    "At least one display must remain on.": "Mindestens ein Bildschirm muss eingeschaltet bleiben."
 }

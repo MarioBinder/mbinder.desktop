@@ -1,7 +1,9 @@
 #include "preview.h"
 #include "monitorlayout.h"
+#include "profiles.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
@@ -20,6 +22,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <functional>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -28,6 +31,7 @@ namespace {
 
 constexpr int ConfirmationMs = 15000;
 constexpr qint64 RequestLimit = 256 * 1024;
+constexpr qint64 ProfileStateLimit = 4 * 1024 * 1024;
 constexpr qint64 LayoutLimit = 128 * 1024;
 constexpr int LayoutRows = 256;
 constexpr int CoordinateLimit = 10000000;
@@ -88,7 +92,7 @@ QString stateDirectory() {
     return QDir(state.isEmpty() ? QDir::homePath() + "/.local/state" : state).filePath("monitorprofile");
 }
 
-bool readFile(const QString& path, FileState& result) {
+bool readFile(const QString& path, FileState& result, qint64 limit = RequestLimit) {
     result = {};
     if (!QFileInfo::exists(path))
         return true;
@@ -96,8 +100,8 @@ bool readFile(const QString& path, FileState& result) {
     if (!file.open(QIODevice::ReadOnly))
         return false;
     result.exists = true;
-    result.bytes = file.read(RequestLimit + 1);
-    return file.error() == QFile::NoError && result.bytes.size() <= RequestLimit;
+    result.bytes = file.read(limit + 1);
+    return file.error() == QFile::NoError && result.bytes.size() <= limit;
 }
 
 QString activeProfile(const FileState& state) {
@@ -109,9 +113,11 @@ QString activeProfile(const FileState& state) {
     return content == "work" || content == "arbeit" ? QStringLiteral("work") : QString{};
 }
 
-bool saveLayout(const QString& path, const QByteArray& data) {
+bool saveLayout(const QString& path, const QByteArray& data, bool privateFile = false) {
     QSaveFile file(path);
-    return file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.commit();
+    return file.open(QIODevice::WriteOnly)
+        && (!privateFile || file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner))
+        && file.write(data) == data.size() && file.commit();
 }
 
 QByteArray hyprctl(const QStringList& arguments, QDeadlineTimer deadline = QDeadlineTimer(2500)) {
@@ -152,15 +158,34 @@ bool sameIdentity(const QJsonObject& a, const QJsonObject& b) {
     return a.value("description") == b.value("description") && a.value("serial") == b.value("serial");
 }
 
-bool sameTopology(const Outputs& expected, const Outputs& actual) {
+bool sameConnected(const Outputs& expected, const Outputs& actual) {
     if (expected.size() != actual.size())
         return false;
     for (auto it = expected.cbegin(); it != expected.cend(); ++it) {
         const auto other = actual.value(it.key());
-        if (other.isEmpty() || !sameIdentity(it.value(), other) || it->value("disabled") != other.value("disabled"))
+        if (other.isEmpty() || !sameIdentity(it.value(), other))
             return false;
     }
     return true;
+}
+
+bool sameTopology(const Outputs& expected, const Outputs& actual) {
+    if (!sameConnected(expected, actual))
+        return false;
+    for (auto it = expected.cbegin(); it != expected.cend(); ++it) {
+        if (it->value("disabled") != actual.value(it.key()).value("disabled"))
+            return false;
+    }
+    return true;
+}
+
+bool matchingGeometry(const QJsonObject& expected, const QJsonObject& actual) {
+    // Hyprland advertises refresh rates with two decimals, but reports the current rate more precisely.
+    return expected.value("width") == actual.value("width") && expected.value("height") == actual.value("height")
+        && expected.value("x") == actual.value("x") && expected.value("y") == actual.value("y")
+        && expected.value("transform") == actual.value("transform") && expected.value("mirrorOf") == actual.value("mirrorOf")
+        && std::abs(expected.value("refreshRate").toDouble() - actual.value("refreshRate").toDouble()) <= 0.006
+        && std::abs(expected.value("scale").toDouble() - actual.value("scale").toDouble()) <= 0.001;
 }
 
 bool matchesLayout(const Outputs& expected, const Outputs& actual) {
@@ -169,13 +194,7 @@ bool matchesLayout(const Outputs& expected, const Outputs& actual) {
     for (auto it = expected.cbegin(); it != expected.cend(); ++it) {
         if (it->value("disabled").toBool())
             continue;
-        const auto other = actual.value(it.key());
-        // Hyprland advertises refresh rates with two decimals, but reports the current rate more precisely.
-        if (it->value("width") != other.value("width") || it->value("height") != other.value("height")
-            || it->value("x") != other.value("x") || it->value("y") != other.value("y")
-            || it->value("transform") != other.value("transform") || it->value("mirrorOf") != other.value("mirrorOf")
-            || std::abs(it->value("refreshRate").toDouble() - other.value("refreshRate").toDouble()) > 0.006
-            || std::abs(it->value("scale").toDouble() - other.value("scale").toDouble()) > 0.001)
+        if (!matchingGeometry(it.value(), actual.value(it.key())))
             return false;
     }
     return true;
@@ -193,10 +212,10 @@ bool waitForLayout(const Outputs& expected, QDeadlineTimer deadline = QDeadlineT
     return false;
 }
 
-bool reload() {
-    if (hyprctl({"reload"}) != "ok")
+bool reload(QDeadlineTimer deadline = QDeadlineTimer(5000)) {
+    if (hyprctl({"reload"}, deadline) != "ok")
         return false;
-    const auto errors = QJsonDocument::fromJson(hyprctl({"-j", "configerrors"}));
+    const auto errors = QJsonDocument::fromJson(hyprctl({"-j", "configerrors"}, deadline));
     if (!errors.isArray())
         return false;
     for (const auto& error : errors.array()) {
@@ -464,6 +483,294 @@ struct Transaction {
     }
 };
 
+bool usableDisplay(const QJsonObject& display) {
+    const auto name = display.value("name").toString();
+    return !name.isEmpty() && name != "FALLBACK" && !name.startsWith("HEADLESS-")
+        && !MonitorLayout::isMirrored(display);
+}
+
+bool visibleDisplay(const QJsonObject& display) {
+    return usableDisplay(display) && !display.value("disabled").toBool()
+        && display.value("dpmsStatus").toBool(true) && !MonitorLayout::currentMode(display).pixels.isEmpty();
+}
+
+bool hasVisibleDisplay(const Outputs& outputs) {
+    return std::ranges::any_of(outputs, visibleDisplay);
+}
+
+QString matchedConnector(const QJsonObject& stored, const QJsonArray& rows, const Outputs& live) {
+    const auto originalName = stored.value("name").toString();
+    if (stored.value("serial").toString().isEmpty() || stored.value("description").toString().isEmpty()) {
+        const auto output = live.value(originalName);
+        return usableDisplay(output) && sameIdentity(output, stored) ? originalName : QString{};
+    }
+    const auto copies = std::ranges::count_if(rows, [&](const QJsonValue& value) {
+        return sameIdentity(value.toObject(), stored);
+    });
+    QString match;
+    for (auto it = live.cbegin(); it != live.cend(); ++it) {
+        if (usableDisplay(it.value()) && sameIdentity(it.value(), stored)) {
+            if (!match.isEmpty() || copies != 1)
+                return {};
+            match = it.key();
+        }
+    }
+    return match;
+}
+
+Outputs matchedRows(const QJsonArray& rows, const Outputs& live) {
+    Outputs result;
+    QSet<QString> duplicates;
+    for (const auto& value : rows) {
+        auto row = value.toObject();
+        const auto name = matchedConnector(row, rows, live);
+        if (name.isEmpty() || duplicates.contains(name))
+            continue;
+        if (result.contains(name)) {
+            duplicates.insert(name);
+            result.remove(name);
+            continue;
+        }
+        row.insert("mirrorOf", live.value(name).value("mirrorOf"));
+        result.insert(name, row);
+    }
+    return result;
+}
+
+bool supportedMode(const QJsonObject& requested, const QJsonObject& live) {
+    const auto mode = MonitorLayout::currentMode(requested);
+    const double scale = requested.value("scale").toDouble();
+    const auto transform = requested.value("transform").toInt(-1);
+    return mode.centihertz > 0 && transform >= 0 && transform <= 7 && MonitorLayout::supportsScale(mode.pixels, scale)
+        && std::ranges::any_of(MonitorLayout::availableModes(live), [&](const MonitorLayout::Mode& supported) {
+            return supported.pixels == mode.pixels && supported.centihertz == mode.centihertz;
+        });
+}
+
+bool updateProfileLayout(QJsonArray& rows, const Outputs& baseline, const QJsonArray& requested) {
+    Outputs updated = baseline;
+    Outputs changes;
+    if (!indexOutputs(requested, changes))
+        return false;
+    for (auto it = changes.cbegin(); it != changes.cend(); ++it) {
+        const auto current = baseline.value(it.key());
+        if (!usableDisplay(current) || !sameIdentity(current, it.value()))
+            return false;
+        auto output = current;
+        for (const auto key : {"width", "height", "refreshRate", "x", "y", "scale", "transform", "disabled"}) {
+            if (const auto value = it->value(key); !value.isUndefined())
+                output.insert(key, value);
+        }
+        if (!output.value("disabled").toBool() && !supportedMode(output, current))
+            return false;
+        updated.insert(it.key(), output);
+    }
+    if (MonitorLayout::overlaps(updated.values()))
+        return false;
+
+    Outputs captured;
+    for (auto it = updated.cbegin(); it != updated.cend(); ++it) {
+        const auto& output = it.value();
+        if (usableDisplay(output) && (output.value("disabled").toBool() || supportedMode(output, baseline.value(it.key()))))
+            captured.insert(it.key(), output);
+    }
+    // Keep settings for displays that were absent or could not be identified unambiguously.
+    QJsonArray merged;
+    for (const auto& value : rows) {
+        if (!captured.contains(matchedConnector(value.toObject(), rows, baseline)))
+            merged.append(value);
+    }
+    for (const auto& output : std::as_const(captured)) {
+        const bool duplicate = std::ranges::any_of(merged, [&](const QJsonValue& value) {
+            const auto prior = value.toObject();
+            return prior.value("name") == output.value("name") && sameIdentity(prior, output);
+        });
+        if (!duplicate)
+            merged.append(output);
+    }
+    rows = merged;
+    return true;
+}
+
+bool matchesProjection(const Outputs& baseline, const Outputs& expected, const Outputs& actual) {
+    if (!sameConnected(baseline, actual) || !hasVisibleDisplay(actual) || MonitorLayout::overlaps(actual.values()))
+        return false;
+    for (auto it = expected.cbegin(); it != expected.cend(); ++it) {
+        const auto output = actual.value(it.key());
+        if (it->value("disabled").toBool() != output.value("disabled").toBool()
+            || (!it->value("disabled").toBool() && !matchingGeometry(it.value(), output)))
+            return false;
+    }
+    return true;
+}
+
+Outputs waitForProjection(const Outputs& baseline, const Outputs& expected, QDeadlineTimer deadline) {
+    do {
+        const auto actual = readOutputs(deadline);
+        if (matchesProjection(baseline, expected, actual))
+            return actual;
+        QThread::msleep(40);
+    } while (!deadline.hasExpired());
+    return {};
+}
+
+struct ManagedTransaction {
+    QString active;
+    QString target;
+    QJsonArray changes;
+    bool switching = false;
+    bool deletePrevious = false;
+    Outputs baseline;
+    Outputs staged;
+    FileState initialFile;
+    Profiles::State candidate;
+    QByteArray marker;
+    QByteArray token;
+    bool touchedSession = false;
+
+    bool unchangedStore() const {
+        FileState current;
+        return readFile(Profiles::statePath(), current, ProfileStateLimit) && current == initialFile;
+    }
+
+    bool markerIsCurrent() const {
+        FileState current;
+        return readFile(Profiles::previewPath(), current, ProfileStateLimit + 256) && current.exists && current.bytes == marker;
+    }
+
+    QString stage() {
+        Profiles::Lock lock;
+        if (!lock.acquire())
+            return message("The monitor profile is currently being changed.");
+        if (!readFile(Profiles::statePath(), initialFile, ProfileStateLimit) || !Profiles::load(candidate))
+            return message("The saved display layout could not be read.");
+        if (active != candidate.active || !matchesLayout(baseline, readOutputs()))
+            return message("The displays or the active profile changed. Review the current layout and try again.");
+
+        auto selected = target.isEmpty() ? nullptr : Profiles::find(candidate, target);
+        if ((!target.isEmpty() && !selected) || (deletePrevious && (active.isEmpty() || active == target)))
+            return message("The proposed display settings are invalid.");
+        auto& rows = selected ? selected->outputs : candidate.standard;
+        if (!switching && !updateProfileLayout(rows, baseline, changes))
+            return message("The proposed display settings are invalid.");
+        const auto expected = matchedRows(rows, baseline);
+        if (!target.isEmpty() && expected.isEmpty())
+            return message("No usable displays match this profile.");
+        auto projected = baseline;
+        for (auto it = expected.cbegin(); it != expected.cend(); ++it) {
+            if (!it->value("disabled").toBool() && !supportedMode(it.value(), baseline.value(it.key())))
+                return message("No usable displays match this profile.");
+            projected[it.key()] = it.value();
+        }
+        const bool retainedDisplay = std::ranges::any_of(projected, [](const QJsonObject& output) {
+            return usableDisplay(output) && !output.value("disabled").toBool();
+        });
+        if (!retainedDisplay)
+            return message("At least one display must remain on.");
+
+        candidate.active = target;
+        if (deletePrevious)
+            candidate.profiles.removeIf([&](const Profiles::Profile& profile) { return profile.id == active; });
+        const auto instance = qgetenv("HYPRLAND_INSTANCE_SIGNATURE");
+        const auto instanceFormat = QRegularExpression("^[A-Za-z0-9_-]{1,160}$");
+        if (!instanceFormat.match(QString::fromLatin1(instance)).hasMatch())
+            return message("The display preview could not be started.");
+        token = QUuid::createUuid().toByteArray(QUuid::Id128);
+        const auto expires = QByteArray::number(QDateTime::currentSecsSinceEpoch() + 30);
+        const auto encoded = Profiles::encode(candidate);
+        Profiles::State validated;
+        if (encoded.isEmpty() || encoded.size() > ProfileStateLimit || !Profiles::decode(encoded, validated))
+            return message("The proposed display settings are invalid.");
+        marker = "mbinder.desktop preview 1\n" + instance + '\t' + expires + '\t' + token + '\n' + encoded;
+        if (!saveLayout(Profiles::previewPath(), marker, true))
+            return message("The display preview could not be started.");
+
+        touchedSession = true;
+        const QDeadlineTimer deadline(5700);
+        if (!reload(deadline) || hyprctl({"repl", "mbinder_desktop.preview_token()"}, deadline) != token)
+            return message("Hyprland did not apply the requested display settings.");
+        staged = waitForProjection(baseline, expected, deadline);
+        return staged.isEmpty() ? message("Hyprland did not apply the requested display settings.") : QString{};
+    }
+
+    bool stillStaged() const {
+        return unchangedStore() && markerIsCurrent() && matchesProjection(staged, staged, readOutputs(QDeadlineTimer(700)));
+    }
+
+    QString commit() {
+        Profiles::Lock lock;
+        if (!lock.acquire())
+            return message("The monitor profile is currently being changed.");
+        if (!stillStaged())
+            return message("The displays or the active profile changed. The new settings were discarded.");
+        if (!Profiles::save(candidate))
+            return message("The display layout could not be saved.");
+
+        const FileState committed{true, Profiles::encode(candidate)};
+        const auto path = Profiles::statePath();
+        FileState current;
+        if (QFile::remove(Profiles::previewPath()) && reload()
+            && !waitForProjection(staged, staged, QDeadlineTimer(1500)).isEmpty()
+            && readFile(path, current, ProfileStateLimit) && current == committed) {
+            touchedSession = false;
+            return {};
+        }
+        if (!readFile(path, current, ProfileStateLimit))
+            return message("Hyprland rejected the saved settings and the previous layout file could not be restored.");
+        if (current != committed)
+            return message("The displays or the active profile changed. The new settings were discarded.");
+        const bool restored = initialFile.exists ? saveLayout(path, initialFile.bytes, true) : QFile::remove(path);
+        if (!restored)
+            return message("Hyprland rejected the saved settings and the previous layout file could not be restored.");
+        return message("Hyprland did not apply the saved display settings. The previous layout was restored.");
+    }
+
+    bool rollback() {
+        if (!touchedSession)
+            return true;
+        Profiles::Lock lock;
+        if (!lock.acquire(3000) || (markerIsCurrent() && !QFile::remove(Profiles::previewPath())) || !reload())
+            return false;
+        const auto actual = readOutputs();
+        if (!hasVisibleDisplay(actual))
+            return false;
+        if (!unchangedStore() || !sameConnected(baseline, actual))
+            return true;
+        return matchesLayout(baseline, actual) || waitForLayout(baseline);
+    }
+};
+
+template <typename Change>
+int runTransaction(QLocalSocket& socket, Change& transaction, const std::function<bool()>& stillStaged = {}) {
+    QString detail = transaction.stage();
+    bool kept = false;
+    if (detail.isEmpty() && sendEvent(socket, "ready")) {
+        QDeadlineTimer deadline(ConfirmationMs);
+        while (!deadline.hasExpired() && socket.state() == QLocalSocket::ConnectedState) {
+            const auto interval = stillStaged ? qMin<qint64>(500, deadline.remainingTime()) : deadline.remainingTime();
+            const auto command = readLine(socket, QDeadlineTimer(interval));
+            if (!deadline.hasExpired() && command == "confirm") {
+                detail = transaction.commit();
+                kept = detail.isEmpty();
+                break;
+            }
+            if (!command.isEmpty() || !stillStaged || socket.state() != QLocalSocket::ConnectedState)
+                break;
+            if (!deadline.hasExpired() && !stillStaged()) {
+                detail = message("The displays or the active profile changed. The new settings were discarded.");
+                break;
+            }
+        }
+    }
+    if (!kept && !transaction.rollback()) {
+        if (!detail.isEmpty())
+            detail += '\n';
+        detail += message("The previous display settings could not be verified after reloading Hyprland.");
+    }
+    sendEvent(socket, "finished", kept, detail);
+    return detail.isEmpty() ? 0 : 1;
+}
+
 } // namespace
 
 Preview::Preview(QObject* parent) : QObject(parent) {
@@ -476,9 +783,16 @@ Preview::Preview(QObject* parent) : QObject(parent) {
 }
 
 bool Preview::start(const QString& profile, const QJsonArray& baseline, const QJsonArray& changes) {
+    return startRequest({{"profile", profile}, {"baseline", baseline}, {"changes", changes}});
+}
+
+bool Preview::switchTo(const QString& active, const QString& target, const QJsonArray& baseline, bool deletePrevious) {
+    return startRequest({{"profile", active}, {"baseline", baseline}, {"target", target}, {"deletePrevious", deletePrevious}});
+}
+
+bool Preview::startRequest(const QJsonObject& request) {
     if (m_active)
         return false;
-    const QJsonObject request{{"profile", profile}, {"baseline", baseline}, {"changes", changes}};
     m_request = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
     const auto address = "mbinder-desktop-" + QUuid::createUuid().toString(QUuid::Id128);
     if (m_request.size() >= RequestLimit || !m_server.listen(address))
@@ -561,40 +875,41 @@ int runPreviewWorker(const QString& socketName) {
         return 1;
 
     const auto request = QJsonDocument::fromJson(readLine(socket, QDeadlineTimer(4000))).object();
-    Transaction transaction;
-    transaction.profile = request.value("profile").toString();
-    if ((transaction.profile != "home" && transaction.profile != "work")
-        || !indexOutputs(request.value("baseline").toArray(), transaction.baseline)
-        || !prepareChanges(request.value("changes").toArray(), transaction.baseline, transaction.expected, transaction.changes)) {
+    const auto active = request.value("profile").toString();
+    const bool switching = request.value("target").isString();
+    const bool legacy = !switching && (active == "home" || active == "work") && !QFileInfo::exists(Profiles::statePath());
+    Outputs baseline;
+    if (!request.value("profile").isString() || !indexOutputs(request.value("baseline").toArray(), baseline)) {
         sendEvent(socket, "finished", false, message("The proposed display settings are invalid."));
         return 1;
     }
-
-    if (!QDir().mkpath(transaction.directory)) {
+    const auto directory = legacy ? stateDirectory() : Profiles::directory();
+    if (!QDir().mkpath(directory)) {
         sendEvent(socket, "finished", false, message("The display profile directory could not be opened."));
         return 1;
     }
-    const ProfileLock sessionLock(transaction.directory + "/mbinder.desktop-preview.lock");
+    const ProfileLock sessionLock(directory + "/mbinder.desktop-preview.lock");
     if (!sessionLock.lock()) {
         sendEvent(socket, "finished", false, message("Another display preview is already running."));
         return 1;
     }
 
-    QString detail = transaction.stage();
-    bool kept = false;
-    if (detail.isEmpty()) {
-        QDeadlineTimer deadline(ConfirmationMs);
-        if (sendEvent(socket, "ready") && readLine(socket, deadline) == "confirm" && !deadline.hasExpired()) {
-            detail = transaction.commit();
-            kept = detail.isEmpty();
-        }
+    if (!legacy) {
+        ManagedTransaction transaction;
+        transaction.active = active;
+        transaction.target = switching ? request.value("target").toString() : active;
+        transaction.switching = switching;
+        transaction.deletePrevious = request.value("deletePrevious").toBool();
+        transaction.baseline = baseline;
+        transaction.changes = request.value("changes").toArray();
+        return runTransaction(socket, transaction, [&] { return transaction.stillStaged(); });
     }
-
-    if (!kept && !transaction.rollback()) {
-        if (!detail.isEmpty())
-            detail += '\n';
-        detail += message("The previous display settings could not be verified after reloading Hyprland.");
+    Transaction transaction;
+    transaction.profile = active;
+    transaction.baseline = baseline;
+    if (!prepareChanges(request.value("changes").toArray(), transaction.baseline, transaction.expected, transaction.changes)) {
+        sendEvent(socket, "finished", false, message("The proposed display settings are invalid."));
+        return 1;
     }
-    sendEvent(socket, "finished", kept, detail);
-    return detail.isEmpty() ? 0 : 1;
+    return runTransaction(socket, transaction);
 }
